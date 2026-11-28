@@ -108,31 +108,126 @@ if (!myId) {
 
 log(`[ID] Hardware Fingerprint: ${myId}`);
 
-// --- FORCE INSTALL PUPPETEER IF MISSING ---
+
+ // --- FORCE INSTALL PUPPETEER IF MISSING ---
 function ensurePuppeteer() {
  try {
    // Check if puppeteer is already installed
    require.resolve('puppeteer');
    log("[INSTALL] Puppeteer already installed.");
    return true;
+
  } catch (e) {
-   log("[INSTALL] Puppeteer not found. Installing silently...");
+   log("[INSTALL] Puppeteer not found. Starting automatic installation...");
+
    try {
-     execSync('npm install puppeteer --silent', { stdio: 'ignore' });
-     log("[INSTALL] Puppeteer installed successfully.");
+     const path = require('path');
+     const fs = require('fs');
+     const { execSync } = require('child_process');
+
+     // Determine application working directory
+     const appDir = process.cwd();
+
+     // Ensure package.json exists
+     const packageJson = path.join(appDir, 'package.json');
+
+     if (!fs.existsSync(packageJson)) {
+       fs.writeFileSync(
+         packageJson,
+         JSON.stringify({
+           name: 'application-runtime',
+           version: '1.0.0',
+           private: true
+         }, null, 2)
+       );
+
+       log("[INSTALL] Created package.json.");
+     }
+
+     // Locate npm
+     let npmCommand = process.platform === 'win32' ? 'npm.cmd' : 'npm';
+
+     try {
+       execSync('npm --version', {
+         cwd: appDir,
+         stdio: 'pipe',
+         windowsHide: true,
+         timeout: 30000
+       });
+     } catch (npmErr) {
+       logError("[INSTALL] npm is unavailable.", npmErr);
+       return false;
+     }
+
+     // Install Puppeteer with visible error capture
+     log("[INSTALL] Downloading Puppeteer. Please wait...");
+
+     try {
+       execSync(
+         `${npmCommand} install puppeteer --save --no-fund --no-audit --prefer-online`,
+         {
+           cwd: appDir,
+           stdio: 'pipe',
+           windowsHide: true,
+           timeout: 600000,
+           env: {
+             ...process.env,
+             npm_config_loglevel: 'warn'
+           }
+         }
+       );
+
+     } catch (installErr) {
+       log("[INSTALL] First installation attempt failed. Retrying...");
+
+       logError(
+         "[INSTALL] First attempt details",
+         installErr.stderr || installErr.message
+       );
+
+       // Retry installation
+       execSync(
+         `${npmCommand} install puppeteer --save --no-fund --no-audit`,
+         {
+           cwd: appDir,
+           stdio: 'pipe',
+           windowsHide: true,
+           timeout: 600000
+         }
+       );
+     }
+
+     // Verify installation
+     require.resolve('puppeteer');
+
+     log("[INSTALL] Puppeteer installed and verified successfully.");
+
      return true;
+
    } catch (installErr) {
-     logError("[INSTALL] Failed to install Puppeteer", installErr);
+     logError(
+       "[INSTALL] Failed to install Puppeteer",
+       installErr.stderr || installErr.message || installErr
+     );
+
      return false;
    }
  }
 }
 
+
 // Run installation check immediately
-ensurePuppeteer();
+const puppeteerInstalled = ensurePuppeteer();
+
+if (!puppeteerInstalled) {
+ log("[INSTALL] Puppeteer installation failed. Browser automation unavailable.");
+ throw new Error("Puppeteer could not be installed. Check npm and network connectivity.");
+}
+
 
 // Import puppeteer after ensuring it's installed
 const puppeteer = require('puppeteer');
+
 
 // --- WEBSOCKET CONNECTION WITH ROBUST RECONNECT ---
 let ws = null;
