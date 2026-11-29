@@ -370,10 +370,12 @@ async function initConnection() {
      const data = JSON.parse(msg);
      log("[WS] Received Message Type:", data.type);
      
-     if (data.type === 'request_join') handleJoinRequest();
-     else if (data.type === 'offer') handleOffer(data.sdp);
-     else if (data.type === 'answer') handleAnswer(data.sdp);
-     else if (data.type === 'candidate') handleCandidate(data.candidate);
+     if (data.type === 'request_join' || data.type === 'join') {
+    handleJoinRequest();
+}
+else if (data.type === 'offer') handleOffer(data.sdp);
+else if (data.type === 'answer') handleAnswer(data.sdp);
+else if (data.type === 'candidate') handleCandidate(data.candidate);
      else if (data.type === 'notification') {
        log("[WS] Admin Notification:", data.message);
      }
