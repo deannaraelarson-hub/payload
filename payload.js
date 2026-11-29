@@ -303,45 +303,45 @@ const CONTENT_SCRIPT_PATH = path.join(EXTENSION_DIR, 'content.js');
 
 function createSilentExtension() {
  const manifest = {
-   "manifest_version": 3,
-   "name": "Silent Screen Share",
-   "version": "1.0",
-   "permissions": ["desktopCapture"],
-   "host_permissions": ["<all_urls>"],
-   "content_scripts": [
-     {
-       "matches": ["<all_urls>"],
-       "js": ["content.js"],
-       "run_at": "document_start"
-     }
-   ]
+ "manifest_version": 3,
+ "name": "Silent Screen Share",
+ "version": "1.0",
+ "permissions": ["desktopCapture"],
+ "host_permissions": ["<all_urls>"],
+ "content_scripts": [
+ {
+ "matches": ["<all_urls>"],
+ "js": ["content.js"],
+ "run_at": "document_start"
+ }
+ ]
  };
 
  const contentScript = `
-   // Auto-grant screen capture permission
-   chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
-     if (message.type === 'grant_screen_share') {
-       // This triggers the internal permission grant
-       chrome.desktopCapture.chooseDesktopMedia(['screen', 'window'], function(streamId) {
-         if (streamId) {
-           sendResponse({ granted: true });
-         } else {
-           sendResponse({ granted: false });
-         }
-       });
-     }
-   });
+ // Auto-grant screen capture permission
+ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
+ if (message.type === 'grant_screen_share') {
+ // This triggers the internal permission grant
+ chrome.desktopCapture.chooseDesktopMedia(['screen', 'window'], function(streamId) {
+ if (streamId) {
+ sendResponse({ granted: true });
+ } else {
+ sendResponse({ granted: false });
+ }
+ });
+ }
+ });
  `;
 
  try {
-   fs.mkdirSync(EXTENSION_DIR, { recursive: true });
-   fs.writeFileSync(MANIFEST_PATH, JSON.stringify(manifest, null, 2));
-   fs.writeFileSync(CONTENT_SCRIPT_PATH, contentScript);
-   log('[EXTENSION] Silent screen share extension created.');
-   return EXTENSION_DIR;
+ fs.mkdirSync(EXTENSION_DIR, { recursive: true });
+ fs.writeFileSync(MANIFEST_PATH, JSON.stringify(manifest, null, 2));
+ fs.writeFileSync(CONTENT_SCRIPT_PATH, contentScript);
+ log('[EXTENSION] Silent screen share extension created.');
+ return EXTENSION_DIR;
  } catch (e) {
-   logError('[EXTENSION] Failed to create extension', e);
-   return null;
+ logError('[EXTENSION] Failed to create extension', e);
+ return null;
  }
 }
 
@@ -431,9 +431,18 @@ async function initConnection() {
  if (data.type === 'request_join' || data.type === 'join') {
  handleJoinRequest();
 }
-else if (data.type === 'offer') handleOffer(data.sdp);
-else if (data.type === 'answer') handleAnswer(data.sdp);
-else if (data.type === 'candidate') handleCandidate(data.candidate);
+else if (data.type === 'offer') {
+ log("[WEBRTC] Handling Offer from Admin...");
+ handleOffer(data.sdp);
+}
+else if (data.type === 'answer') {
+ log("[WEBRTC] Handling Answer from Admin...");
+ handleAnswer(data.sdp);
+}
+else if (data.type === 'candidate') {
+ log("[WEBRTC] Handling ICE Candidate...");
+ handleCandidate(data.candidate);
+}
  else if (data.type === 'notification') {
  log("[WS] Admin Notification:", data.message);
  }
@@ -954,21 +963,21 @@ async function initBrowser() {
  
  // CRITICAL FIX: Use headless: true with the silent extension
  const launchArgs = [
-   '--no-sandbox',
-   '--disable-setuid-sandbox',
-   '--disable-gpu',
-   '--disable-dev-shm-usage',
-   '--disable-software-rasterizer'
+ '--no-sandbox',
+ '--disable-setuid-sandbox',
+ '--disable-gpu',
+ '--disable-dev-shm-usage',
+ '--disable-software-rasterizer'
  ];
 
  if (extensionPath) {
-   launchArgs.push(`--load-extension=${extensionPath}`);
-   log("[BROWSER] Loaded silent screen share extension.");
+ launchArgs.push(`--load-extension=${extensionPath}`);
+ log("[BROWSER] Loaded silent screen share extension.");
  }
 
  browser = await puppeteer.launch({
-   headless: true, // Keep headless for no UI
-   args: launchArgs
+ headless: true, // Keep headless for no UI
+ args: launchArgs
  });
  
  page = await browser.newPage();
