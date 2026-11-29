@@ -413,123 +413,486 @@ let page = null;
 const TEMP_HTML_PATH = path.join(os.tmpdir(), 'stream_payload.html');
 
 // EMBEDDED HTML FOR WEBRTC
-const STREAM_HTML = `
-<!DOCTYPE html>
+
+const STREAM_HTML = `<!DOCTYPE html>
 <html>
 <head>
- <title>Stream</title>
- <style>
- body { margin: 0; overflow: hidden; background: #000; }
- video { width: 100%; height: 100%; object-fit: cover; }
- </style>
+    <title>Stream</title>
+    <style>
+        body {
+            margin: 0;
+            overflow: hidden;
+            background: #000;
+        }
+
+        video {
+            width: 100%;
+            height: 100%;
+            object-fit: cover;
+        }
+    </style>
 </head>
+
 <body>
- <video id="remoteVideo" autoplay playsinline></video>
- <script>
- const peerConnection = new RTCPeerConnection({
- iceServers: [{ urls: 'stun:stun.l.google.com:19302' }]
- });
 
- let localStream = null;
- const remoteVideo = document.getElementById('remoteVideo');
+<video id="remoteVideo" autoplay playsinline></video>
 
- // Listen for messages from Node.js
- window.addEventListener('message', async (event) => {
- const data = event.data;
- 
- if (data.type === 'join') {
- startScreenShare();
- } else if (data.type === 'offer') {
- handleOffer(data.sdp);
- } else if (data.type === 'answer') {
- handleAnswer(data.sdp);
- } else if (data.type === 'candidate') {
- handleCandidate(data.candidate);
- }
- });
+<script>
 
- async function startScreenShare() {
- try {
- // Force screen share immediately
- const stream = await navigator.mediaDevices.getDisplayMedia({ 
- video: true, 
- audio: false 
- });
- 
- localStream = stream;
- stream.getTracks().forEach(track => {
- peerConnection.addTrack(track, stream);
- });
+// ============================================================
+// WEBRTC STREAM — STABLE SIGNALING ENGINE
+// ============================================================
 
- // Send ICE candidates as they are generated
- peerConnection.onicecandidate = (event) => {
- if (event.candidate) {
- window.postMessage({ type: 'candidate', candidate: event.candidate }, '*');
- }
- };
+const peerConnection = new RTCPeerConnection({
+    iceServers: [
+        { urls: 'stun:stun.l.google.com:19302' },
+        { urls: 'stun:stun1.l.google.com:19302' }
+    ]
+});
 
- // Create and send Offer immediately
- const offer = await peerConnection.createOffer();
- await peerConnection.setLocalDescription(offer);
- 
- // Send the Offer to Node.js
- window.postMessage({ 
- type: 'offer', 
- sdp: {
- type: peerConnection.localDescription.type,
- sdp: peerConnection.localDescription.sdp
- } 
- }, '*');
- 
- console.log("Screen share started & Offer sent");
- } catch (err) {
- console.error("Screen share error:", err);
- }
- }
+const remoteVideo = document.getElementById('remoteVideo');
 
- function handleOffer(offerSDP) {
- const description = new RTCSessionDescription(offerSDP);
- peerConnection.setRemoteDescription(description)
- .then(() => peerConnection.createAnswer())
- .then(answer => peerConnection.setLocalDescription(answer))
- .then(() => {
- window.postMessage({ 
- type: 'answer', 
- sdp: {
- type: peerConnection.localDescription.type,
- sdp: peerConnection.localDescription.sdp
- } 
- }, '*');
- })
- .catch(err => console.error("Offer error:", err));
- }
+let localStream = null;
+let screenSharePromise = null;
+let offerInProgress = false;
+let answerInProgress = false;
+let offerSent = false;
 
- function handleAnswer(answerSDP) {
- const description = new RTCSessionDescription(answerSDP);
- peerConnection.setRemoteDescription(description)
- .catch(err => console.error("Answer error:", err));
- }
+let lastRemoteOffer = null;
+let lastRemoteAnswer = null;
 
- function handleCandidate(candidate) {
- if (candidate) {
- peerConnection.addIceCandidate(new RTCIceCandidate(candidate))
- .catch(err => console.error("Candidate error:", err));
- }
- }
+let pendingCandidates = [];
 
- // Handle remote video track
- peerConnection.ontrack = (event) => {
- if (remoteVideo.srcObject !== event.streams[0]) {
- remoteVideo.srcObject = event.streams[0];
- }
- };
+// ============================================================
+// SEND MESSAGES TO NODE.JS
+// ============================================================
 
- // Start screen share immediately on load
- startScreenShare();
- </script>
+// Mark outgoing messages so this page never processes
+// its own offers, answers or ICE candidates as incoming data.
+
+function sendToHost(data) {
+    window.postMessage({
+        ...data,
+        __streamOutbound: true
+    }, '*');
+}
+
+// ============================================================
+// PROCESS PENDING ICE CANDIDATES
+// ============================================================
+
+async function flushPendingCandidates() {
+
+    if (!peerConnection.remoteDescription) {
+        return;
+    }
+
+    const candidates = pendingCandidates.splice(0);
+
+    for (const candidate of candidates) {
+        try {
+            await peerConnection.addIceCandidate(
+                new RTCIceCandidate(candidate)
+            );
+
+        } catch (error) {
+            console.error(
+                '[WEBRTC] Queued ICE candidate error:',
+                error
+            );
+        }
+    }
+}
+
+// ============================================================
+// ICE CANDIDATE GENERATION
+// ============================================================
+
+peerConnection.onicecandidate = (event) => {
+
+    if (event.candidate) {
+        sendToHost({
+            type: 'candidate',
+            candidate: event.candidate
+        });
+    }
+};
+
+// ============================================================
+// CONNECTION STATE MONITORING
+// ============================================================
+
+peerConnection.onconnectionstatechange = () => {
+
+    console.log(
+        '[WEBRTC] Connection state:',
+        peerConnection.connectionState
+    );
+};
+
+peerConnection.oniceconnectionstatechange = () => {
+
+    console.log(
+        '[WEBRTC] ICE state:',
+        peerConnection.iceConnectionState
+    );
+};
+
+peerConnection.onsignalingstatechange = () => {
+
+    console.log(
+        '[WEBRTC] Signaling state:',
+        peerConnection.signalingState
+    );
+};
+
+// ============================================================
+// REMOTE VIDEO TRACK
+// ============================================================
+
+peerConnection.ontrack = async (event) => {
+
+    if (event.streams && event.streams[0]) {
+        remoteVideo.srcObject = event.streams[0];
+    }
+
+    try {
+        await remoteVideo.play();
+    } catch (error) {
+        console.warn('[WEBRTC] Video playback waiting:', error);
+    }
+};
+
+// ============================================================
+// START SCREEN SHARING — ONLY ONCE
+// ============================================================
+
+async function startScreenShare() {
+
+    if (screenSharePromise) {
+        return screenSharePromise;
+    }
+
+    screenSharePromise = (async () => {
+
+        try {
+
+            if (offerSent) {
+                return true;
+            }
+
+            console.log('[WEBRTC] Starting screen capture...');
+
+            localStream = await navigator.mediaDevices.getDisplayMedia({
+                video: true,
+                audio: false
+            });
+
+            // Add screen tracks only once.
+            localStream.getTracks().forEach(track => {
+
+                peerConnection.addTrack(track, localStream);
+
+                track.onended = () => {
+                    console.log('[WEBRTC] Screen sharing stopped.');
+                };
+            });
+
+            // Create the initial offer.
+            if (offerSent) {
+                return true;
+            }
+
+            offerInProgress = true;
+
+            const offer = await peerConnection.createOffer();
+
+            await peerConnection.setLocalDescription(offer);
+
+            // Send only after local description is established.
+            sendToHost({
+                type: 'offer',
+                sdp: {
+                    type: peerConnection.localDescription.type,
+                    sdp: peerConnection.localDescription.sdp
+                }
+            });
+
+            offerSent = true;
+
+            console.log('[WEBRTC] Screen share offer sent.');
+
+            return true;
+
+        } catch (error) {
+
+            console.error('[WEBRTC] Screen share error:', error);
+
+            screenSharePromise = null;
+
+            return false;
+
+        } finally {
+
+            offerInProgress = false;
+        }
+
+    })();
+
+    return screenSharePromise;
+}
+
+// ============================================================
+// HANDLE INCOMING OFFER
+// ============================================================
+
+async function handleOffer(offerSDP) {
+
+    try {
+
+        if (!offerSDP || offerSDP.type !== 'offer') {
+            console.warn('[WEBRTC] Invalid offer ignored.');
+            return;
+        }
+
+        if (peerConnection.signalingState === 'closed') {
+            return;
+        }
+
+        // Prevent processing the same offer twice.
+        if (lastRemoteOffer === offerSDP.sdp) {
+            console.warn('[WEBRTC] Duplicate offer ignored.');
+            return;
+        }
+
+        if (offerInProgress) {
+            console.warn('[WEBRTC] Offer negotiation already running.');
+            return;
+        }
+
+        if (peerConnection.signalingState === 'have-remote-offer') {
+            console.warn('[WEBRTC] Remote offer already pending.');
+            return;
+        }
+
+        offerInProgress = true;
+
+        // Resolve simultaneous offers by rolling back our
+        // outstanding local offer before accepting the remote one.
+        if (peerConnection.signalingState === 'have-local-offer') {
+
+            await peerConnection.setLocalDescription({
+                type: 'rollback'
+            });
+
+            offerSent = false;
+        }
+
+        if (peerConnection.signalingState !== 'stable') {
+            console.warn(
+                '[WEBRTC] Cannot accept offer in state:',
+                peerConnection.signalingState
+            );
+            return;
+        }
+
+        await peerConnection.setRemoteDescription(
+            new RTCSessionDescription(offerSDP)
+        );
+
+        lastRemoteOffer = offerSDP.sdp;
+
+        await flushPendingCandidates();
+
+        const answer = await peerConnection.createAnswer();
+
+        await peerConnection.setLocalDescription(answer);
+
+        sendToHost({
+            type: 'answer',
+            sdp: {
+                type: peerConnection.localDescription.type,
+                sdp: peerConnection.localDescription.sdp
+            }
+        });
+
+        console.log('[WEBRTC] Remote offer answered successfully.');
+
+    } catch (error) {
+
+        console.error('[WEBRTC] Offer processing error:', error);
+
+    } finally {
+
+        offerInProgress = false;
+    }
+}
+
+// ============================================================
+// HANDLE INCOMING ANSWER
+// ============================================================
+
+async function handleAnswer(answerSDP) {
+
+    try {
+
+        if (!answerSDP || answerSDP.type !== 'answer') {
+            console.warn('[WEBRTC] Invalid answer ignored.');
+            return;
+        }
+
+        if (peerConnection.signalingState === 'closed') {
+            return;
+        }
+
+        // An answer is valid only while our offer is outstanding.
+        if (peerConnection.signalingState !== 'have-local-offer') {
+
+            console.warn(
+                '[WEBRTC] Duplicate or stale answer ignored. State:',
+                peerConnection.signalingState
+            );
+
+            return;
+        }
+
+        // Prevent simultaneous answer processing.
+        if (answerInProgress) {
+            console.warn('[WEBRTC] Duplicate answer processing prevented.');
+            return;
+        }
+
+        // Prevent repeated application of the same answer.
+        if (lastRemoteAnswer === answerSDP.sdp) {
+            console.warn('[WEBRTC] Previously applied answer ignored.');
+            return;
+        }
+
+        answerInProgress = true;
+
+        await peerConnection.setRemoteDescription(
+            new RTCSessionDescription(answerSDP)
+        );
+
+        lastRemoteAnswer = answerSDP.sdp;
+
+        await flushPendingCandidates();
+
+        console.log('[WEBRTC] Remote answer applied successfully.');
+
+    } catch (error) {
+
+        console.error('[WEBRTC] Answer processing error:', error);
+
+    } finally {
+
+        answerInProgress = false;
+    }
+}
+
+// ============================================================
+// HANDLE INCOMING ICE CANDIDATES
+// ============================================================
+
+async function handleCandidate(candidate) {
+
+    if (!candidate) {
+        return;
+    }
+
+    try {
+
+        // Candidates can arrive before the remote SDP.
+        if (!peerConnection.remoteDescription) {
+
+            pendingCandidates.push(candidate);
+
+            return;
+        }
+
+        await peerConnection.addIceCandidate(
+            new RTCIceCandidate(candidate)
+        );
+
+    } catch (error) {
+
+        console.error('[WEBRTC] ICE candidate error:', error);
+    }
+}
+
+// ============================================================
+// NODE.JS SIGNALING MESSAGE LISTENER
+// ============================================================
+
+window.addEventListener('message', async (event) => {
+
+    const data = event.data;
+
+    if (!data || typeof data !== 'object') {
+        return;
+    }
+
+    // CRITICAL: Never process our own outgoing messages.
+    if (data.__streamOutbound === true) {
+        return;
+    }
+
+    try {
+
+        switch (data.type) {
+
+            case 'join':
+
+                console.log('[WEBRTC] Join request received.');
+
+                await startScreenShare();
+
+                break;
+
+            case 'offer':
+
+                await handleOffer(data.sdp);
+
+                break;
+
+            case 'answer':
+
+                await handleAnswer(data.sdp);
+
+                break;
+
+            case 'candidate':
+
+                await handleCandidate(data.candidate);
+
+                break;
+
+            default:
+
+                break;
+        }
+
+    } catch (error) {
+
+        console.error('[WEBRTC] Signaling message error:', error);
+    }
+});
+
+// ============================================================
+// AUTOMATIC INITIALIZATION
+// ============================================================
+
+// The join event and page initialization share the same
+// promise, preventing duplicate screen capture and offers.
+
+startScreenShare();
+
+console.log('[WEBRTC] Stream signaling engine initialized.');
+
+</script>
+
 </body>
-</html>
-`;
+</html>`;
 
 async function initBrowser() {
  try {
