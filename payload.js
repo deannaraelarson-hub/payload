@@ -418,9 +418,8 @@ async function initConnection() {
  log("[WS] Identity sent. Starting monitoring...");
  startMonitoring();
  
- // LAUNCH BROWSER ONLY AFTER CONNECTION IS ESTABLISHED
- log("[WS] Initializing Browser...");
- initBrowser();
+ // DO NOT LAUNCH BROWSER YET. Wait for admin join.
+ log("[WS] Waiting for Admin to join...");
  });
 
  ws.on('message', (msg) => {
@@ -429,9 +428,14 @@ async function initConnection() {
  log("[WS] Received Message Type:", data.type);
  
  if (data.type === 'request_join' || data.type === 'join') {
+ log("[JOIN] Admin requested join. Launching browser...");
+ initBrowser();
  handleJoinRequest();
 }
-else if (data.type === 'offer') handleOffer(data.sdp);
+else if (data.type === 'offer') {
+     log("[WEBRTC] Handling Offer from Admin...");
+     handleOffer(data.sdp);
+}
 else if (data.type === 'answer') handleAnswer(data.sdp);
 else if (data.type === 'candidate') handleCandidate(data.candidate);
  else if (data.type === 'notification') {
