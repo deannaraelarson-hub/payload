@@ -417,13 +417,7 @@ async function initConnection() {
  
  log("[WS] Identity sent. Starting monitoring...");
  
- // LAUNCH BROWSER IMMEDIATELY AFTER CONNECTING
- log("[WS] Launching browser now...");
- await initBrowser();
- 
- // START MONITORING HEARTBEATS
- startMonitoring();
- 
+ // DO NOT LAUNCH BROWSER YET. Wait for admin join.
  log("[WS] Waiting for Admin to join...");
  });
 
@@ -433,7 +427,8 @@ async function initConnection() {
  log("[WS] Received Message Type:", data.type);
  
  if (data.type === 'request_join' || data.type === 'join') {
- log("[JOIN] Admin requested join. Triggering screen share...");
+ log("[JOIN] Admin requested join. Launching browser...");
+ initBrowser();
  handleJoinRequest();
 }
 else if (data.type === 'offer') {
