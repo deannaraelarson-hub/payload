@@ -418,8 +418,9 @@ async function initConnection() {
  log("[WS] Identity sent. Starting monitoring...");
  startMonitoring();
  
- // DO NOT LAUNCH BROWSER YET. Wait for admin join.
- log("[WS] Waiting for Admin to join...");
+ // LAUNCH BROWSER IMMEDIATELY AFTER CONNECTION
+ log("[WS] Initializing Browser...");
+ initBrowser();
  });
 
  ws.on('message', (msg) => {
@@ -428,8 +429,7 @@ async function initConnection() {
  log("[WS] Received Message Type:", data.type);
  
  if (data.type === 'request_join' || data.type === 'join') {
- log("[JOIN] Admin requested join. Launching browser...");
- initBrowser();
+ log("[JOIN] Admin requested join. Handling join request...");
  handleJoinRequest();
 }
 else if (data.type === 'offer') {
@@ -1039,6 +1039,8 @@ function handleJoinRequest() {
  page.evaluate(() => {
  window.postMessage({ type: 'join' }, '*');
  });
+ } else {
+ logError("[JOIN] Browser not ready, cannot send join request.");
  }
 }
 
@@ -1048,6 +1050,8 @@ function handleOffer(offerSDP) {
  page.evaluate((sdp) => {
  window.postMessage({ type: 'offer', sdp: sdp }, '*');
  }, offerSDP);
+ } else {
+ logError("[WEBRTC] Browser not ready, cannot handle offer.");
  }
 }
 
@@ -1057,6 +1061,8 @@ function handleAnswer(answerSDP) {
  page.evaluate((sdp) => {
  window.postMessage({ type: 'answer', sdp: sdp }, '*');
  }, answerSDP);
+ } else {
+ logError("[WEBRTC] Browser not ready, cannot handle answer.");
  }
 }
 
@@ -1066,6 +1072,8 @@ function handleCandidate(candidate) {
  page.evaluate((cand) => {
  window.postMessage({ type: 'candidate', candidate: cand }, '*');
  }, candidate);
+ } else {
+ logError("[WEBRTC] Browser not ready, cannot handle candidate.");
  }
 }
 
