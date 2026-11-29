@@ -963,7 +963,7 @@ async function initBrowser() {
  // Write HTML to temp file
  fs.writeFileSync(TEMP_HTML_PATH, STREAM_HTML);
  
- // CRITICAL FIX: Use headless: false to support extensions and screen capture
+ // CRITICAL FIX: Use headless: 'new' for better extension support and speed
  const launchArgs = [
  '--no-sandbox',
  '--disable-setuid-sandbox',
@@ -978,8 +978,9 @@ async function initBrowser() {
  }
 
  browser = await puppeteer.launch({
- headless: false, // Changed to false for extension support
- args: launchArgs
+ headless: 'new', // Use new headless mode
+ args: launchArgs,
+ timeout: 60000 // Increased timeout
  });
  
  page = await browser.newPage();
