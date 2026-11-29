@@ -417,6 +417,10 @@ async function initConnection() {
  
  log("[WS] Identity sent. Starting monitoring...");
  startMonitoring();
+ 
+ // LAUNCH BROWSER ONLY AFTER CONNECTION IS ESTABLISHED
+ log("[WS] Initializing Browser...");
+ initBrowser();
  });
 
  ws.on('message', (msg) => {
@@ -1075,5 +1079,4 @@ server.listen(PORT, '0.0.0.0', () => {
 
 // --- INITIALIZATION ---
 initConnection();
-// Start the browser immediately so it's ready when join request comes
-initBrowser();
+// Browser will be launched inside initConnection after WS is open
