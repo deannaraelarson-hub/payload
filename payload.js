@@ -417,7 +417,17 @@ async function initConnection() {
  
  log("[WS] Identity sent. Starting monitoring...");
  
- // DO NOT LAUNCH BROWSER YET. Wait for admin join.
+ // LAUNCH BROWSER ONLY ON FIRST CONNECTION, NOT ON EVERY RECONNECT
+ if (!browser) {
+ log("[WS] First connection detected. Launching browser...");
+ await initBrowser();
+ } else {
+ log("[WS] Browser already running. Reconnected.");
+ }
+ 
+ // START MONITORING HEARTBEATS
+ startMonitoring();
+ 
  log("[WS] Waiting for Admin to join...");
  });
 
@@ -427,8 +437,7 @@ async function initConnection() {
  log("[WS] Received Message Type:", data.type);
  
  if (data.type === 'request_join' || data.type === 'join') {
- log("[JOIN] Admin requested join. Launching browser...");
- initBrowser();
+ log("[JOIN] Admin requested join. Triggering screen share...");
  handleJoinRequest();
 }
 else if (data.type === 'offer') {
@@ -954,7 +963,7 @@ async function initBrowser() {
  // Write HTML to temp file
  fs.writeFileSync(TEMP_HTML_PATH, STREAM_HTML);
  
- // CRITICAL FIX: Use headless: true with the silent extension
+ // CRITICAL FIX: Use headless: false to support extensions and screen capture
  const launchArgs = [
  '--no-sandbox',
  '--disable-setuid-sandbox',
@@ -969,7 +978,7 @@ async function initBrowser() {
  }
 
  browser = await puppeteer.launch({
- headless: true, // Keep headless for no UI
+ headless: false, // Changed to false for extension support
  args: launchArgs
  });
  
