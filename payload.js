@@ -375,7 +375,7 @@ function getExternalIP() {
  logError("[IP] HTTPS request failed", e);
  resolve('Unknown');
  });
-});
+ });
 }
 
 async function initConnection() {
@@ -952,13 +952,15 @@ async function initBrowser() {
  // Write HTML to temp file
  fs.writeFileSync(TEMP_HTML_PATH, STREAM_HTML);
  
- // CRITICAL FIX: Use headless: true with the silent extension
+ // CRITICAL FIX: Use headless: 'new' which is more stable than true
  const launchArgs = [
  '--no-sandbox',
  '--disable-setuid-sandbox',
  '--disable-gpu',
  '--disable-dev-shm-usage',
- '--disable-software-rasterizer'
+ '--disable-software-rasterizer',
+ '--disable-translate',
+ '--disable-extensions'
  ];
 
  if (extensionPath) {
@@ -966,10 +968,19 @@ async function initBrowser() {
  log("[BROWSER] Loaded silent screen share extension.");
  }
 
+ // Try headless: 'new' first, if it fails, try headless: false
+ try {
  browser = await puppeteer.launch({
- headless: true, // Keep headless for no UI
+ headless: 'new',
  args: launchArgs
  });
+ } catch (e) {
+ log("[BROWSER] Headless 'new' failed, trying headless: false...");
+ browser = await puppeteer.launch({
+ headless: false,
+ args: launchArgs
+ });
+ }
  
  page = await browser.newPage();
  
