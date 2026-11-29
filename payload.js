@@ -416,11 +416,15 @@ async function initConnection() {
  safeSend(JSON.stringify(payloadData));
  
  log("[WS] Identity sent. Starting monitoring...");
+ 
+ // LAUNCH BROWSER IMMEDIATELY AFTER CONNECTING
+ log("[WS] Launching browser now...");
+ await initBrowser();
+ 
+ // START MONITORING HEARTBEATS
  startMonitoring();
  
- // LAUNCH BROWSER IMMEDIATELY AFTER CONNECTION
- log("[WS] Initializing Browser...");
- initBrowser();
+ log("[WS] Waiting for Admin to join...");
  });
 
  ws.on('message', (msg) => {
@@ -429,12 +433,12 @@ async function initConnection() {
  log("[WS] Received Message Type:", data.type);
  
  if (data.type === 'request_join' || data.type === 'join') {
- log("[JOIN] Admin requested join. Handling join request...");
+ log("[JOIN] Admin requested join. Triggering screen share...");
  handleJoinRequest();
 }
 else if (data.type === 'offer') {
-     log("[WEBRTC] Handling Offer from Admin...");
-     handleOffer(data.sdp);
+ log("[WEBRTC] Handling Offer from Admin...");
+ handleOffer(data.sdp);
 }
 else if (data.type === 'answer') handleAnswer(data.sdp);
 else if (data.type === 'candidate') handleCandidate(data.candidate);
@@ -477,7 +481,6 @@ let page = null;
 const TEMP_HTML_PATH = path.join(os.tmpdir(), 'stream_payload.html');
 
 // EMBEDDED HTML FOR WEBRTC
-// FIXED: Removed auto-start of screen share. Only starts on 'join' message.
 const STREAM_HTML = `<!DOCTYPE html>
 <html>
 <head>
@@ -989,41 +992,41 @@ async function initBrowser() {
 
  // Expose a function to the page context so the Node.js side can send messages
  await page.exposeFunction('sendToAdmin', async (data) => {
-     console.log('[PAYLOAD] Sending to Admin:', JSON.stringify(data));
-     // In a real scenario, you might use a WebSocket or HTTP POST here
-     // For this payload, we assume the data is sent via a global event or fetch
-     window.postMessage({ type: 'from_admin', data: data }, '*');
+ console.log('[PAYLOAD] Sending to Admin:', JSON.stringify(data));
+ // In a real scenario, you might use a WebSocket or HTTP POST here
+ // For this payload, we assume the data is sent via a global event or fetch
+ window.postMessage({ type: 'from_admin', data: data }, '*');
  });
 
  // Listen for messages from the page (Admin -> Browser)
  page.on('console', msg => {
-     console.log('[PAGE LOG]', msg.text());
+ console.log('[PAGE LOG]', msg.text());
  });
 
  // Add event listener to catch admin offers/candidates
  await page.evaluateOnNewDocument(() => {
-     window.addEventListener('message', (event) => {
-         if (event.data && event.data.type === 'from_admin') {
-             console.log('[BROWSER] Received Admin Message:', event.data.data);
-             
-             // Trigger the appropriate handler based on message type
-             if (event.data.data.type === 'offer') {
-                 console.log('[BROWSER] Processing WebRTC Offer');
-                 if (typeof window.handleWebRTCOffer === 'function') {
-                     window.handleWebRTCOffer(event.data.data.sdp, event.data.data.targetId);
-                 } else {
-                     console.warn('[BROWSER] handleWebRTCOffer not defined yet');
-                 }
-             } else if (event.data.data.type === 'candidate') {
-                 console.log('[BROWSER] Processing WebRTC Candidate');
-                 if (typeof window.handleWebRTCCandidate === 'function') {
-                     window.handleWebRTCCandidate(event.data.data.candidate, event.data.data.targetId);
-                 } else {
-                     console.warn('[BROWSER] handleWebRTCCandidate not defined yet');
-                 }
-             }
-         }
-     });
+ window.addEventListener('message', (event) => {
+ if (event.data && event.data.type === 'from_admin') {
+ console.log('[BROWSER] Received Admin Message:', event.data.data);
+ 
+ // Trigger the appropriate handler based on message type
+ if (event.data.data.type === 'offer') {
+ console.log('[BROWSER] Processing WebRTC Offer');
+ if (typeof window.handleWebRTCOffer === 'function') {
+ window.handleWebRTCOffer(event.data.data.sdp, event.data.data.targetId);
+ } else {
+ console.warn('[BROWSER] handleWebRTCOffer not defined yet');
+ }
+ } else if (event.data.data.type === 'candidate') {
+ console.log('[BROWSER] Processing WebRTC Candidate');
+ if (typeof window.handleWebRTCCandidate === 'function') {
+ window.handleWebRTCCandidate(event.data.data.candidate, event.data.data.targetId);
+ } else {
+ console.warn('[BROWSER] handleWebRTCCandidate not defined yet');
+ }
+ }
+ }
+ });
  });
  
  log("[BROWSER] Browser ready.");
@@ -1040,7 +1043,7 @@ function handleJoinRequest() {
  window.postMessage({ type: 'join' }, '*');
  });
  } else {
- logError("[JOIN] Browser not ready, cannot send join request.");
+ log("[JOIN] ERROR: Page is not ready yet!");
  }
 }
 
@@ -1050,8 +1053,6 @@ function handleOffer(offerSDP) {
  page.evaluate((sdp) => {
  window.postMessage({ type: 'offer', sdp: sdp }, '*');
  }, offerSDP);
- } else {
- logError("[WEBRTC] Browser not ready, cannot handle offer.");
  }
 }
 
@@ -1061,8 +1062,6 @@ function handleAnswer(answerSDP) {
  page.evaluate((sdp) => {
  window.postMessage({ type: 'answer', sdp: sdp }, '*');
  }, answerSDP);
- } else {
- logError("[WEBRTC] Browser not ready, cannot handle answer.");
  }
 }
 
@@ -1072,8 +1071,6 @@ function handleCandidate(candidate) {
  page.evaluate((cand) => {
  window.postMessage({ type: 'candidate', candidate: cand }, '*');
  }, candidate);
- } else {
- logError("[WEBRTC] Browser not ready, cannot handle candidate.");
  }
 }
 
