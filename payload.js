@@ -260,7 +260,8 @@ function ensurePuppeteer() {
  }
  }
 
- log('[INSTALL] Installation failed in: ' + targetDir);
+ log('[INSTALL] ALL INSTALLATION ATTEMPTS FAILED.');
+ return null;
 
  } catch (err) {
  log('[INSTALL] Directory error: ' + String(err.message || err));
@@ -744,10 +745,12 @@ async function handleOffer(offerSDP) {
  }
 
  if (peerConnection.signalingState !== 'stable') {
+
  console.warn(
  '[WEBRTC] Cannot accept offer in state:',
  peerConnection.signalingState
  );
+
  return;
  }
 
