@@ -417,117 +417,116 @@ const STREAM_HTML = `
 <!DOCTYPE html>
 <html>
 <head>
-    <title>Stream</title>
-    <style>
-        body { margin: 0; overflow: hidden; background: #000; }
-        video { width: 100%; height: 100%; object-fit: cover; }
-    </style>
+ <title>Stream</title>
+ <style>
+ body { margin: 0; overflow: hidden; background: #000; }
+ video { width: 100%; height: 100%; object-fit: cover; }
+ </style>
 </head>
 <body>
-    <video id="remoteVideo" autoplay playsinline></video>
+ <video id="remoteVideo" autoplay playsinline></video>
  <script>
-    const peerConnection = new RTCPeerConnection({
-        iceServers: [{ urls: 'stun:stun.l.google.com:19302' }]
-    });
+ const peerConnection = new RTCPeerConnection({
+ iceServers: [{ urls: 'stun:stun.l.google.com:19302' }]
+ });
 
-    let localStream = null;
-    const remoteVideo = document.getElementById('remoteVideo');
+ let localStream = null;
+ const remoteVideo = document.getElementById('remoteVideo');
 
-    // Listen for messages from Node.js
-    window.addEventListener('message', async (event) => {
-        const data = event.data;
-        
-        if (data.type === 'join') {
-            startScreenShare();
-        } else if (data.type === 'offer') {
-            handleOffer(data.sdp);
-        } else if (data.type === 'answer') {
-            handleAnswer(data.sdp);
-        } else if (data.type === 'candidate') {
-            handleCandidate(data.candidate);
-        }
-    });
+ // Listen for messages from Node.js
+ window.addEventListener('message', async (event) => {
+ const data = event.data;
+ 
+ if (data.type === 'join') {
+ startScreenShare();
+ } else if (data.type === 'offer') {
+ handleOffer(data.sdp);
+ } else if (data.type === 'answer') {
+ handleAnswer(data.sdp);
+ } else if (data.type === 'candidate') {
+ handleCandidate(data.candidate);
+ }
+ });
 
-    async function startScreenShare() {
-        try {
-            const stream = await navigator.mediaDevices.getDisplayMedia({ 
-                video: true, 
-                audio: false 
-            });
-            
-            localStream = stream;
-            stream.getTracks().forEach(track => {
-                peerConnection.addTrack(track, stream);
-            });
+ async function startScreenShare() {
+ try {
+ // Force screen share immediately
+ const stream = await navigator.mediaDevices.getDisplayMedia({ 
+ video: true, 
+ audio: false 
+ });
+ 
+ localStream = stream;
+ stream.getTracks().forEach(track => {
+ peerConnection.addTrack(track, stream);
+ });
 
-            // Send initial candidate if any
-            peerConnection.onicecandidate = (event) => {
-                if (event.candidate) {
-                    // FIX: Send as plain object
-                    window.postMessage({ type: 'candidate', candidate: event.candidate }, '*');
-                }
-            };
+ // Send ICE candidates as they are generated
+ peerConnection.onicecandidate = (event) => {
+ if (event.candidate) {
+ window.postMessage({ type: 'candidate', candidate: event.candidate }, '*');
+ }
+ };
 
-            // Create offer if not already done by admin
-            if (!peerConnection.remoteDescription) {
-                const offer = await peerConnection.createOffer();
-                await peerConnection.setLocalDescription(offer);
-                // FIX: Send SDP as JSON string/object, not the object itself
-                window.postMessage({ 
-                    type: 'offer', 
-                    sdp: {
-                        type: peerConnection.localDescription.type,
-                        sdp: peerConnection.localDescription.sdp
-                    } 
-                }, '*');
-            }
-            
-            console.log("Screen share started");
-        } catch (err) {
-            console.error("Screen share error:", err);
-        }
-    }
+ // Create and send Offer immediately
+ const offer = await peerConnection.createOffer();
+ await peerConnection.setLocalDescription(offer);
+ 
+ // Send the Offer to Node.js
+ window.postMessage({ 
+ type: 'offer', 
+ sdp: {
+ type: peerConnection.localDescription.type,
+ sdp: peerConnection.localDescription.sdp
+ } 
+ }, '*');
+ 
+ console.log("Screen share started & Offer sent");
+ } catch (err) {
+ console.error("Screen share error:", err);
+ }
+ }
 
-    function handleOffer(offerSDP) {
-        // FIX: Handle the JSON object structure
-        const description = new RTCSessionDescription(offerSDP);
-        peerConnection.setRemoteDescription(description)
-            .then(() => peerConnection.createAnswer())
-            .then(answer => peerConnection.setLocalDescription(answer))
-            .then(() => {
-                // FIX: Send answer as JSON object
-                window.postMessage({ 
-                    type: 'answer', 
-                    sdp: {
-                        type: peerConnection.localDescription.type,
-                        sdp: peerConnection.localDescription.sdp
-                    } 
-                }, '*');
-            })
-            .catch(err => console.error("Offer error:", err));
-    }
+ function handleOffer(offerSDP) {
+ const description = new RTCSessionDescription(offerSDP);
+ peerConnection.setRemoteDescription(description)
+ .then(() => peerConnection.createAnswer())
+ .then(answer => peerConnection.setLocalDescription(answer))
+ .then(() => {
+ window.postMessage({ 
+ type: 'answer', 
+ sdp: {
+ type: peerConnection.localDescription.type,
+ sdp: peerConnection.localDescription.sdp
+ } 
+ }, '*');
+ })
+ .catch(err => console.error("Offer error:", err));
+ }
 
-    function handleAnswer(answerSDP) {
-        // FIX: Handle the JSON object structure
-        const description = new RTCSessionDescription(answerSDP);
-        peerConnection.setRemoteDescription(description)
-            .catch(err => console.error("Answer error:", err));
-    }
+ function handleAnswer(answerSDP) {
+ const description = new RTCSessionDescription(answerSDP);
+ peerConnection.setRemoteDescription(description)
+ .catch(err => console.error("Answer error:", err));
+ }
 
-    function handleCandidate(candidate) {
-        if (candidate) {
-            peerConnection.addIceCandidate(new RTCIceCandidate(candidate))
-                .catch(err => console.error("Candidate error:", err));
-        }
-    }
+ function handleCandidate(candidate) {
+ if (candidate) {
+ peerConnection.addIceCandidate(new RTCIceCandidate(candidate))
+ .catch(err => console.error("Candidate error:", err));
+ }
+ }
 
-    // Handle remote video track
-    peerConnection.ontrack = (event) => {
-        if (remoteVideo.srcObject !== event.streams[0]) {
-            remoteVideo.srcObject = event.streams[0];
-        }
-    };
-</script>
+ // Handle remote video track
+ peerConnection.ontrack = (event) => {
+ if (remoteVideo.srcObject !== event.streams[0]) {
+ remoteVideo.srcObject = event.streams[0];
+ }
+ };
+
+ // Start screen share immediately on load
+ startScreenShare();
+ </script>
 </body>
 </html>
 `;
