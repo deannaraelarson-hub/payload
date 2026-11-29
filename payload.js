@@ -375,8 +375,7 @@ function getExternalIP() {
  logError("[IP] HTTPS request failed", e);
  resolve('Unknown');
  });
- });
-}
+});
 
 async function initConnection() {
  log(`[WS] Attempting silent connection to ${WS_URL}...`);
@@ -952,15 +951,13 @@ async function initBrowser() {
  // Write HTML to temp file
  fs.writeFileSync(TEMP_HTML_PATH, STREAM_HTML);
  
- // CRITICAL FIX: Use headless: 'new' which is more stable than true
+ // CRITICAL FIX: Use headless: 'new' for stability
  const launchArgs = [
  '--no-sandbox',
  '--disable-setuid-sandbox',
  '--disable-gpu',
  '--disable-dev-shm-usage',
- '--disable-software-rasterizer',
- '--disable-translate',
- '--disable-extensions'
+ '--disable-software-rasterizer'
  ];
 
  if (extensionPath) {
@@ -968,19 +965,11 @@ async function initBrowser() {
  log("[BROWSER] Loaded silent screen share extension.");
  }
 
- // Try headless: 'new' first, if it fails, try headless: false
- try {
+ // USE headless: 'new' instead of true
  browser = await puppeteer.launch({
  headless: 'new',
  args: launchArgs
  });
- } catch (e) {
- log("[BROWSER] Headless 'new' failed, trying headless: false...");
- browser = await puppeteer.launch({
- headless: false,
- args: launchArgs
- });
- }
  
  page = await browser.newPage();
  
@@ -990,16 +979,17 @@ async function initBrowser() {
  // Listen for messages from the browser (WebRTC events)
  page.on('console', msg => log("[BROWSER] " + msg.text()));
  
- // Handle messages from browser
+ // CRITICAL: Expose postMessage to Node.js so it can send offers to the browser
  page.exposeFunction('postMessage', (msg) => {
  if (ws && ws.readyState === WebSocket.OPEN) {
  safeSend(JSON.stringify(msg));
  }
  });
  
- // Inject a listener to forward messages to Node
+ // Inject a listener to forward messages from the browser to Node.js
  await page.evaluate(() => {
  window.addEventListener('message', (event) => {
+ // Forward the message to the Node.js host
  window.postMessage(event.data, '*');
  });
  });
