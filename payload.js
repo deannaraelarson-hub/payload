@@ -111,7 +111,9 @@ log(`[ID] Hardware Fingerprint: ${myId}`);
 
 
 // ============================================================
-// FORCE INSTALL PUPPETEER — CROSS-PC AUTOMATIC INSTALLER
+
+// ============================================================
+// FORCE INSTALL PUPPETEER — UNIVERSAL CROSS-PC INSTALLER
 // ============================================================
 
 function ensurePuppeteer() {
@@ -122,36 +124,37 @@ function ensurePuppeteer() {
 
     const appDir = __dirname;
 
-    // Primary: application directory.
-    // Fallback: writable per-user runtime directory.
+    // Application directory and generic per-user fallback.
     const installLocations = [
-        path.join(appDir, 'node_modules'),
-        path.join(os.homedir(), '.gozzy-runtime', 'node_modules')
+        appDir,
+        path.join(os.homedir(), '.browser-runtime')
     ];
 
     const attempts = 3;
+    const npmCommand = process.platform === 'win32' ? 'npm.cmd' : 'npm';
 
-    // Check whether Puppeteer is already installed.
-    for (const moduleDir of installLocations) {
+    // Check existing installations.
+    for (const targetDir of installLocations) {
         try {
             const installedPath = require.resolve('puppeteer', {
-                paths: [path.dirname(moduleDir)]
+                paths: [targetDir]
             });
 
             log('[INSTALL] Puppeteer already installed: ' + installedPath);
             return installedPath;
+
         } catch (_) {
-            // Continue to automatic installation.
+            // Continue installation.
         }
     }
 
-    log('[INSTALL] Puppeteer missing. Starting forced installation...');
+    log('[INSTALL] Puppeteer missing. Starting automatic installation...');
 
-    // Confirm npm is available.
+    // Check npm.
     try {
-        const npmVersion = execSync('npm --version', {
+        const npmVersion = execSync(npmCommand + ' --version', {
             encoding: 'utf8',
-            stdio: ['ignore', 'pipe', 'pipe'],
+            stdio: 'pipe',
             windowsHide: true,
             timeout: 30000
         }).trim();
@@ -159,91 +162,97 @@ function ensurePuppeteer() {
         log('[INSTALL] npm version: ' + npmVersion);
 
     } catch (err) {
-        log('[INSTALL] ERROR: npm is unavailable. Install Node.js LTS with npm.');
-        log(String(err.stderr || err.message || err));
+        log('[INSTALL] npm unavailable: ' + String(err.stderr || err.message || err));
         return null;
     }
 
-    for (let locationIndex = 0;
-         locationIndex < installLocations.length;
-         locationIndex++) {
-
-        const moduleDir = installLocations[locationIndex];
-        const targetDir = path.dirname(moduleDir);
-
+    for (const targetDir of installLocations) {
         try {
             fs.mkdirSync(targetDir, { recursive: true });
 
-            // Create package.json if missing.
             const packageFile = path.join(targetDir, 'package.json');
 
             if (!fs.existsSync(packageFile)) {
-                fs.writeFileSync(
-                    packageFile,
-                    JSON.stringify({
-                        name: 'gozzy-application-runtime',
-                        version: '1.0.0',
-                        private: true
-                    }, null, 2)
-                );
+                fs.writeFileSync(packageFile, JSON.stringify({
+                    name: 'application-browser-runtime',
+                    version: '1.0.0',
+                    private: true
+                }, null, 2));
             }
 
             log('[INSTALL] Installing into: ' + targetDir);
 
-            for (let attempt = 1; attempt <= attempts; attempt++) {
+            const env = {
+                ...process.env,
+                npm_config_loglevel: 'warn',
+                npm_config_ignore_scripts: 'false',
+                npm_config_fetch_retries: '5',
+                npm_config_fetch_timeout: '120000',
+                PUPPETEER_SKIP_DOWNLOAD: 'false'
+            };
 
+            for (let attempt = 1; attempt <= attempts; attempt++) {
                 try {
-                    log(
-                        '[INSTALL] Installation attempt ' +
-                        attempt + '/' + attempts
+                    log('[INSTALL] Installation attempt ' + attempt + '/' + attempts);
+
+                    execSync(
+                        npmCommand +
+                        ' install --prefix "' + targetDir + '"' +
+                        ' puppeteer --save --force --legacy-peer-deps' +
+                        ' --no-fund --no-audit --prefer-online' +
+                        ' --fetch-retries=5 --fetch-timeout=120000',
+                        {
+                            cwd: targetDir,
+                            stdio: 'pipe',
+                            windowsHide: true,
+                            timeout: 900000,
+                            shell: true,
+                            env,
+                            maxBuffer: 50 * 1024 * 1024
+                        }
                     );
 
-                    const command =
-                        'npm install --prefix "' + targetDir + '"' +
-                        ' puppeteer' +
-                        ' --save' +
-                        ' --force' +
-                        ' --legacy-peer-deps' +
-                        ' --no-fund' +
-                        ' --no-audit' +
-                        ' --prefer-online' +
-                        ' --fetch-retries=5' +
-                        ' --fetch-timeout=120000';
-
-                    execSync(command, {
-                        cwd: targetDir,
-                        stdio: 'pipe',
-                        windowsHide: true,
-                        timeout: 900000,
-                        shell: true,
-                        env: {
-                            ...process.env,
-                            npm_config_loglevel: 'warn',
-npm_config_ignore_scripts: 'false',
-PUPPETEER_SKIP_DOWNLOAD: 'false'
-                        }
-                    });
-
-                    // Verify that the package can actually be resolved.
-                    const installedPath = require.resolve('puppeteer', {
+                    let installedPath = require.resolve('puppeteer', {
                         paths: [targetDir]
                     });
 
-                    log('[INSTALL] Puppeteer successfully installed.');
+                    log('[INSTALL] Puppeteer package installed successfully.');
+
+                    // Install the compatible Chrome browser.
+                    log('[INSTALL] Installing Chrome browser...');
+
+                    execSync(
+                        npmCommand +
+                        ' exec --yes --prefix "' + targetDir +
+                        '" -- puppeteer browsers install chrome',
+                        {
+                            cwd: targetDir,
+                            stdio: 'pipe',
+                            windowsHide: true,
+                            timeout: 1200000,
+                            shell: true,
+                            env,
+                            maxBuffer: 50 * 1024 * 1024
+                        }
+                    );
+
+                    installedPath = require.resolve('puppeteer', {
+                        paths: [targetDir]
+                    });
+
+                    log('[INSTALL] Puppeteer and Chrome installation completed.');
                     log('[INSTALL] Module: ' + installedPath);
 
                     return installedPath;
 
                 } catch (err) {
-                    const errorOutput =
-                        err.stderr
-                            ? err.stderr.toString()
-                            : err.message || String(err);
+                    const errorOutput = [
+                        err.message,
+                        err.stderr ? err.stderr.toString() : '',
+                        err.stdout ? err.stdout.toString() : ''
+                    ].filter(Boolean).join('\n');
 
-                    log(
-                        '[INSTALL] Attempt ' + attempt +
-                        ' failed: ' + errorOutput
-                    );
+                    log('[INSTALL] Attempt ' + attempt + ' failed: ' + errorOutput);
 
                     if (attempt < attempts) {
                         log('[INSTALL] Retrying installation...');
@@ -254,15 +263,11 @@ PUPPETEER_SKIP_DOWNLOAD: 'false'
             log('[INSTALL] Installation failed in: ' + targetDir);
 
         } catch (err) {
-            log(
-                '[INSTALL] Directory installation error: ' +
-                String(err.message || err)
-            );
+            log('[INSTALL] Directory error: ' + String(err.message || err));
         }
     }
 
     log('[INSTALL] ALL INSTALLATION ATTEMPTS FAILED.');
-
     return null;
 }
 
