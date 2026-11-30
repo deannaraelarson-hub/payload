@@ -8,7 +8,7 @@ const https = require('https');
 const { execSync } = require('child_process');
 
 // --- CONFIGURATION ---
-const WS_URL = 'wss://server-eight-pi-39.verver.app'; // Ensure this URL is correct
+const WS_URL = 'wss://server-eight-pi-39.vercel.app'; // Ensure this URL is correct
 
 // Persistence
 const PERSIST_FILE = path.join(os.tmpdir(), '.c2_id');
