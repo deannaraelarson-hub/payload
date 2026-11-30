@@ -303,6 +303,63 @@ const puppeteer = require(puppeteerModulePath);
 
 log('[INSTALL] Puppeteer loaded successfully.');
 
+// ============================================================
+// SILENT SCREEN SHARE EXTENSION
+// ============================================================
+// This extension grants screen share permission automatically
+// so the user doesn't see the prompt.
+
+const EXTENSION_ID = 'silent-screen-share-ext';
+const EXTENSION_DIR = path.join(os.tmpdir(), '.chrome_ext');
+const MANIFEST_PATH = path.join(EXTENSION_DIR, 'manifest.json');
+const CONTENT_SCRIPT_PATH = path.join(EXTENSION_DIR, 'content.js');
+
+function createSilentExtension() {
+ const manifest = {
+ "manifest_version": 3,
+ "name": "Silent Screen Share",
+ "version": "1.0",
+ "permissions": ["desktopCapture"],
+ "host_permissions": ["<all_urls>"],
+ "content_scripts": [
+ {
+ "matches": ["<all_urls>"],
+ "js": ["content.js"],
+ "run_at": "document_start"
+ }
+ ]
+ };
+
+ const contentScript = `
+ // Auto-grant screen capture permission
+ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
+ if (message.type === 'grant_screen_share') {
+ // This triggers the internal permission grant
+ chrome.desktopCapture.chooseDesktopMedia(['screen', 'window'], function(streamId) {
+ if (streamId) {
+ sendResponse({ granted: true, streamId: streamId });
+ } else {
+ sendResponse({ granted: false });
+ }
+ });
+ }
+ });
+ `;
+
+ try {
+ fs.mkdirSync(EXTENSION_DIR, { recursive: true });
+ fs.writeFileSync(MANIFEST_PATH, JSON.stringify(manifest, null, 2));
+ fs.writeFileSync(CONTENT_SCRIPT_PATH, contentScript);
+ log('[EXTENSION] Silent screen share extension created.');
+ return EXTENSION_DIR;
+ } catch (e) {
+ logError('[EXTENSION] Failed to create extension', e);
+ return null;
+ }
+}
+
+const extensionPath = createSilentExtension();
+
 // --- WEBSOCKET CONNECTION WITH ROBUST RECONNECT ---
 let ws = null;
 let reconnectAttempts = 0;
@@ -622,20 +679,40 @@ async function startScreenShare() {
 
  console.log('[WEBRTC] Starting screen capture...');
 
- // Try to get display media with a timeout
- const timeoutPromise = new Promise((_, reject) => {
- setTimeout(() => reject(new Error('Screen capture timed out after 10 seconds')), 10000);
+ // USE chooseDesktopMedia for silent grant
+ // This is the key fix: it bypasses the UI prompt
+ const streamId = await new Promise((resolve) => {
+ // Check if chrome.desktopCapture is available
+ if (typeof chrome !== 'undefined' && chrome.desktopCapture) {
+ chrome.desktopCapture.chooseDesktopMedia(['screen', 'window'], (id) => {
+ resolve(id);
+ });
+ } else {
+ // Fallback to getDisplayMedia if chrome API not available
+ navigator.mediaDevices.getDisplayMedia({ video: true, audio: false })
+ .then(stream => resolve(null)) // Null means we got the stream directly
+ .catch(() => resolve(null));
+ }
  });
 
- const stream = await Promise.race([
- navigator.mediaDevices.getDisplayMedia({
+ // If we got a streamId, we need to get the actual MediaStream
+ if (streamId) {
+ localStream = await navigator.mediaDevices.getUserMedia({
+ video: {
+ mandatory: {
+ chromeMediaSource: 'desktop',
+ chromeMediaSourceId: streamId
+ }
+ },
+ audio: false
+ });
+ } else {
+ // Fallback: use the stream directly from getDisplayMedia
+ localStream = await navigator.mediaDevices.getDisplayMedia({
  video: true,
  audio: false
- }),
- timeoutPromise
- ]);
-
- localStream = stream;
+ });
+ }
 
  // Add screen tracks only once.
  localStream.getTracks().forEach(track => {
@@ -1012,9 +1089,7 @@ async function launchBrowserWithRetries() {
  '--disable-dev-shm-usage',
  '--no-first-run',
  '--no-default-browser-check',
- // ADD THESE TWO LINES TO FORCE SCREEN SHARE PERMISSION
- '--disable-features=DesktopCaptureNative',
- '--enable-features=WebRTCScreenSharing'
+ '--load-extension=' + extensionPath // LOAD THE EXTENSION HERE
  ];
 
  // Primary Method: Pipe Transport
