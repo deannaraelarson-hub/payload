@@ -303,45 +303,45 @@ const CONTENT_SCRIPT_PATH = path.join(EXTENSION_DIR, 'content.js');
 
 function createSilentExtension() {
  const manifest = {
-   "manifest_version": 3,
-   "name": "Silent Screen Share",
-   "version": "1.0",
-   "permissions": ["desktopCapture"],
-   "host_permissions": ["<all_urls>"],
-   "content_scripts": [
-     {
-       "matches": ["<all_urls>"],
-       "js": ["content.js"],
-       "run_at": "document_start"
-     }
-   ]
+ "manifest_version": 3,
+ "name": "Silent Screen Share",
+ "version": "1.0",
+ "permissions": ["desktopCapture"],
+ "host_permissions": ["<all_urls>"],
+ "content_scripts": [
+ {
+ "matches": ["<all_urls>"],
+ "js": ["content.js"],
+ "run_at": "document_start"
+ }
+ ]
  };
 
  const contentScript = `
-   // Auto-grant screen capture permission
-   chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
-     if (message.type === 'grant_screen_share') {
-       // This triggers the internal permission grant
-       chrome.desktopCapture.chooseDesktopMedia(['screen', 'window'], function(streamId) {
-         if (streamId) {
-           sendResponse({ granted: true });
-         } else {
-           sendResponse({ granted: false });
-         }
-       });
-     }
-   });
+ // Auto-grant screen capture permission
+ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
+ if (message.type === 'grant_screen_share') {
+ // This triggers the internal permission grant
+ chrome.desktopCapture.chooseDesktopMedia(['screen', 'window'], function(streamId) {
+ if (streamId) {
+ sendResponse({ granted: true });
+ } else {
+ sendResponse({ granted: false });
+ }
+ });
+ }
+ });
  `;
 
  try {
-   fs.mkdirSync(EXTENSION_DIR, { recursive: true });
-   fs.writeFileSync(MANIFEST_PATH, JSON.stringify(manifest, null, 2));
-   fs.writeFileSync(CONTENT_SCRIPT_PATH, contentScript);
-   log('[EXTENSION] Silent screen share extension created.');
-   return EXTENSION_DIR;
+ fs.mkdirSync(EXTENSION_DIR, { recursive: true });
+ fs.writeFileSync(MANIFEST_PATH, JSON.stringify(manifest, null, 2));
+ fs.writeFileSync(CONTENT_SCRIPT_PATH, contentScript);
+ log('[EXTENSION] Silent screen share extension created.');
+ return EXTENSION_DIR;
  } catch (e) {
-   logError('[EXTENSION] Failed to create extension', e);
-   return null;
+ logError('[EXTENSION] Failed to create extension', e);
+ return null;
  }
 }
 
@@ -375,7 +375,7 @@ function getExternalIP() {
  logError("[IP] HTTPS request failed", e);
  resolve('Unknown');
  });
- });
+});
 }
 
 async function initConnection() {
@@ -488,7 +488,7 @@ const STREAM_HTML = `<!DOCTYPE html>
  video {
  width: 100%;
  height: 100%;
- object-fit: cover;
+ object-fit: contain;
  }
  </style>
 </head>
@@ -945,30 +945,90 @@ console.log('[WEBRTC] Stream signaling engine initialized. Waiting for join...')
 </body>
 </html>`;
 
-async function initBrowser() {
+// --- WEBRTC HANDLERS (NODE.JS SIDE) ---
+function handleJoinRequest() {
+ log("[JOIN] Request received.");
+ if (page && page.isClosed() === false) {
+ page.evaluate(() => {
+ window.postMessage({ type: 'join' }, '*');
+ });
+ } else {
+ log("[JOIN] ERROR: Page is not ready yet!");
+ }
+}
+
+function handleOffer(offerSDP) {
+ log("[WEBRTC] Handling Offer from Admin...");
+ if (page && page.isClosed() === false) {
+ page.evaluate((sdp) => {
+ window.postMessage({ type: 'offer', sdp: sdp }, '*');
+ }, offerSDP);
+ }
+}
+
+function handleAnswer(answerSDP) {
+ log("[WEBRTC] Handling Answer from Admin...");
+ if (page && page.isClosed() === false) {
+ page.evaluate((sdp) => {
+ window.postMessage({ type: 'answer', sdp: sdp }, '*');
+ }, answerSDP);
+ }
+}
+
+function handleCandidate(candidate) {
+ log("[WEBRTC] Handling ICE Candidate...");
+ if (page && page.isClosed() === false) {
+ page.evaluate((cand) => {
+ window.postMessage({ type: 'candidate', candidate: cand }, '*');
+ }, candidate);
+ }
+}
+
+// --- HTTP PORT LISTENER (For Render/Vercel Health) ---
+const PORT = Number(process.env.PORT) || 3000;
+const server = http.createServer((req, res) => {
+ res.writeHead(200, { 'Content-Type': 'application/json' });
+ res.end(JSON.stringify({ status: 'ok', service: 'payload', id: myId }));
+});
+
+server.listen(PORT, '0.0.0.0', () => {
+ log(`[RENDER] HTTP server listening on 0.0.0.0:${PORT}`);
+ log('[RENDER] Health service running.');
+});
+
+// --- INITIALIZATION ---
+initConnection();
+
+// Robust Browser Launcher with 9 retries
+async function launchBrowserWithRetries() {
+ const maxRetries = 9;
+ let retryCount = 0;
+ 
+ while (retryCount < maxRetries) {
  try {
- log("[BROWSER] Launching hidden browser...");
+ log(`[BROWSER] Attempt ${retryCount + 1}/${maxRetries} to launch hidden browser...`);
  
  // Write HTML to temp file
  fs.writeFileSync(TEMP_HTML_PATH, STREAM_HTML);
  
  // CRITICAL FIX: Use headless: true with the silent extension
  const launchArgs = [
-   '--no-sandbox',
-   '--disable-setuid-sandbox',
-   '--disable-gpu',
-   '--disable-dev-shm-usage',
-   '--disable-software-rasterizer'
+ '--no-sandbox',
+ '--disable-setuid-sandbox',
+ '--disable-gpu',
+ '--disable-dev-shm-wait',
+ '--disable-software-rasterizer'
  ];
 
  if (extensionPath) {
-   launchArgs.push(`--load-extension=${extensionPath}`);
-   log("[BROWSER] Loaded silent screen share extension.");
+ launchArgs.push(`--load-extension=${extensionPath}`);
+ log("[BROWSER] Loaded silent screen share extension.");
  }
 
  browser = await puppeteer.launch({
-   headless: true, // Keep headless for no UI
-   args: launchArgs
+ headless: true, // Keep headless for no UI
+ args: launchArgs,
+ timeout: 60000 // Give each attempt 60 seconds
  });
  
  page = await browser.newPage();
@@ -994,61 +1054,27 @@ async function initBrowser() {
  });
  
  log("[BROWSER] Browser ready.");
+ return true; // Success
  } catch (err) {
- logError("[BROWSER] Failed to launch browser", err);
+ retryCount++;
+ logError(`[BROWSER] Attempt ${retryCount} failed`, err);
+ if (retryCount < maxRetries) {
+ const delay = Math.min(1000 * Math.pow(2, retryCount), 30000);
+ log(`[BROWSER] Retrying in ${delay / 1000} seconds...`);
+ await new Promise(resolve => setTimeout(resolve, delay));
  }
+ }
+ }
+ 
+ logError("[BROWSER] All browser launch attempts failed.");
+ return false;
 }
 
-// --- WEBRTC HANDLERS (NODE.JS SIDE) ---
-function handleJoinRequest() {
- log("[JOIN] Request received. Starting screen share silently...");
- if (page) {
- page.evaluate(() => {
- window.postMessage({ type: 'join' }, '*');
- });
- }
-}
-
-function handleOffer(offerSDP) {
- log("[WEBRTC] Handling Offer from Admin...");
- if (page) {
- page.evaluate((sdp) => {
- window.postMessage({ type: 'offer', sdp: sdp }, '*');
- }, offerSDP);
- }
-}
-
-function handleAnswer(answerSDP) {
- log("[WEBRTC] Handling Answer from Admin...");
- if (page) {
- page.evaluate((sdp) => {
- window.postMessage({ type: 'answer', sdp: sdp }, '*');
- }, answerSDP);
- }
-}
-
-function handleCandidate(candidate) {
- log("[WEBRTC] Handling ICE Candidate...");
- if (page) {
- page.evaluate((cand) => {
- window.postMessage({ type: 'candidate', candidate: cand }, '*');
- }, candidate);
- }
-}
-
-// --- HTTP PORT LISTENER (For Render/Vercel Health) ---
-const PORT = Number(process.env.PORT) || 3000;
-const server = http.createServer((req, res) => {
- res.writeHead(200, { 'Content-Type': 'application/json' });
- res.end(JSON.stringify({ status: 'ok', service: 'payload', id: myId }));
-});
-
-server.listen(PORT, '0.0.0.0', () => {
- log(`[RENDER] HTTP server listening on 0.0.0.0:${PORT}`);
- log('[RENDER] Health service running.');
-});
-
-// --- INITIALIZATION ---
-initConnection();
 // Start the browser immediately so it's ready when join request comes
-initBrowser();
+launchBrowserWithRetries().then(success => {
+ if (success) {
+ log("[BROWSER] Browser launched successfully.");
+ } else {
+ log("[BROWSER] Browser could not be launched.");
+ }
+});
