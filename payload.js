@@ -417,8 +417,9 @@ async function initConnection() {
   
   log("[WS] Identity sent. Starting monitoring...");
   
-  // DO NOT LAUNCH BROWSER YET. Wait for admin join.
-  log("[WS] Waiting for Admin to join...");
+  // CRITICAL FIX: Launch browser IMMEDIATELY after sending info
+  // This ensures the browser is ready before any offers arrive
+  initBrowser();
  });
 
  ws.on('message', (msg) => {
@@ -427,12 +428,11 @@ async function initConnection() {
    log("[WS] Received Message Type:", data.type);
    
    if (data.type === 'request_join' || data.type === 'join') {
-    log("[JOIN] Admin requested join. Launching browser...");
-    initBrowser();
+    log("[JOIN] Admin requested join. Browser already launched.");
     handleJoinRequest();
    }
    else if (data.type === 'offer') {
-    // FIX: Handle offer even if browser isn't ready yet by buffering it
+    // Now that browser is always ready, we can handle offer directly
     if (page) {
      handleOffer(data.sdp);
     } else {
