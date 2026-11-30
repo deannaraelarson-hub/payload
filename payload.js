@@ -108,10 +108,6 @@ if (!myId) {
 
 log(`[ID] Hardware Fingerprint: ${myId}`);
 
-
-
-// ============================================================
-
 // ============================================================
 // FORCE INSTALL PUPPETEER — UNIVERSAL CROSS-PC INSTALLER
 // ============================================================
@@ -346,8 +342,6 @@ function createSilentExtension() {
 }
 
 const extensionPath = createSilentExtension();
-
-
 
 // --- WEBSOCKET CONNECTION WITH ROBUST RECONNECT ---
 let ws = null;
