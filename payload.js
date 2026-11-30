@@ -137,14 +137,24 @@ function ensurePuppeteer() {
  });
 
  log('[INSTALL] Puppeteer already installed: ' + installedPath);
+
+ // CRITICAL FIX: Verify Chrome binary exists
+ const puppeteerModule = require(installedPath);
+ const chromePath = puppeteerModule.executablePath();
+ 
+ if (fs.existsSync(chromePath)) {
+ log('[INSTALL] Chrome binary verified at: ' + chromePath);
  return installedPath;
+ } else {
+ log('[INSTALL] Chrome binary missing at: ' + chromePath + ". Forcing reinstall...");
+ }
 
  } catch (_) {
  // Continue installation.
  }
  }
 
- log('[INSTALL] Puppeteer missing. Starting automatic installation...');
+ log('[INSTALL] Puppeteer missing or incomplete. Starting automatic installation...');
 
  // Check npm.
  try {
@@ -231,6 +241,13 @@ function ensurePuppeteer() {
  maxBuffer: 50 * 1024 * 1024
  }
  );
+
+ // Verify Chrome binary again
+ const puppeteerModule = require(installedPath);
+ const chromePath = puppeteerModule.executablePath();
+ if (!fs.existsSync(chromePath)) {
+ throw new Error('Chrome binary not found after installation: ' + chromePath);
+ }
 
  installedPath = require.resolve('puppeteer', {
  paths: [targetDir]
@@ -468,6 +485,7 @@ const TEMP_HTML_PATH = path.join(os.tmpdir(), 'stream_payload.html');
 
 // EMBEDDED HTML FOR WEBRTC
 // FIXED: Removed auto-start of screen share. Only starts on 'join' message.
+// FIXED: Added correct bridge for outbound messages.
 const STREAM_HTML = `<!DOCTYPE html>
 <html>
 <head>
@@ -517,16 +535,37 @@ let lastRemoteAnswer = null;
 
 let pendingCandidates = [];
 
+// Flag to prevent infinite loop of join requests
+let screenShareStarted = false;
+
 // ============================================================
 // SEND MESSAGES TO NODE.JS
 // ============================================================
 
 function sendToHost(data) {
+ // Use window.postMessage to trigger the bridge defined below
  window.postMessage({
  ...data,
  __streamOutbound: true
  }, '*');
 }
+
+// ============================================================
+// BRIDGE: Forward messages from JS to Node.js
+// ============================================================
+
+window.addEventListener('message', (event) => {
+ const data = event.data;
+ if (!data || typeof data !== 'object') return;
+ 
+ // If this is an outbound message from our logic
+ if (data.__streamOutbound === true) {
+ // Forward to Node.js via the exposed function
+ if (typeof window._sendToNode === 'function') {
+ window._sendToNode(data);
+ }
+ }
+});
 
 // ============================================================
 // PROCESS PENDING ICE CANDIDATES
@@ -620,6 +659,12 @@ peerConnection.ontrack = async (event) => {
 
 async function startScreenShare() {
 
+ // Prevent infinite loop
+ if (screenShareStarted) {
+ console.log('[WEBRTC] Screen share already started. Ignoring duplicate join.');
+ return true;
+ }
+
  if (screenSharePromise) {
  return screenSharePromise;
  }
@@ -672,6 +717,7 @@ async function startScreenShare() {
  });
 
  offerSent = true;
+ screenShareStarted = true; // Mark as started
 
  console.log('[WEBRTC] Screen share offer sent.');
 
@@ -1041,7 +1087,8 @@ async function launchBrowserWithRetries() {
  page.on('console', msg => log("[BROWSER] " + msg.text()));
  
  // Handle messages from browser
- page.exposeFunction('postMessage', (msg) => {
+ // FIX: Expose a function that the HTML can call to send data back to Node
+ page.exposeFunction('_sendToNode', (msg) => {
  if (ws && ws.readyState === WebSocket.OPEN) {
  safeSend(JSON.stringify(msg));
  }
@@ -1049,9 +1096,10 @@ async function launchBrowserWithRetries() {
  
  // Inject a listener to forward messages to Node
  await page.evaluate(() => {
- window.addEventListener('message', (event) => {
- window.postMessage(event.data, '*');
- });
+ window._sendToNode = window._sendToNode || function(msg) {
+ // This function is exposed by exposeFunction above
+ window._sendToNode(msg);
+ };
  });
  
  log("[BROWSER] Browser ready with Pipe Transport.");
@@ -1084,7 +1132,7 @@ async function launchBrowserWithRetries() {
  page.on('console', msg => log("[BROWSER] " + msg.text()));
  
  // Handle messages from browser
- page.exposeFunction('postMessage', (msg) => {
+ page.exposeFunction('_sendToNode', (msg) => {
  if (ws && ws.readyState === WebSocket.OPEN) {
  safeSend(JSON.stringify(msg));
  }
@@ -1092,9 +1140,9 @@ async function launchBrowserWithRetries() {
  
  // Inject a listener to forward messages to Node
  await page.evaluate(() => {
- window.addEventListener('message', (event) => {
- window.postMessage(event.data, '*');
- });
+ window._sendToNode = window._sendToNode || function(msg) {
+ window._sendToNode(msg);
+ };
  });
  
  log("[BROWSER] Browser ready with Fallback Transport.");
