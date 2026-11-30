@@ -109,62 +109,7 @@ if (!myId) {
 log(`[ID] Hardware Fingerprint: ${myId}`);
 
 // ============================================================
-// AUTOMATIC CHROME MANAGEMENT (Primary Method)
-// Uses puppeteer-core to connect to an automatically managed Chrome instance
-// This avoids the stdout timeout issue entirely
-// ============================================================
-
-async function launchChromeWithAutoManagement() {
- log('[BROWSER] Attempting Automatic Chrome Management...');
- 
- try {
- // Check if puppeteer-core is available
- let ppCore;
- try {
- ppCore = require('puppeteer-core');
- log('[INSTALL] puppeteer-core found.');
- } catch (e) {
- log('[INSTALL] puppeteer-core not found, trying to install...');
- try {
- execSync('npm install puppeteer-core --save --force --legacy-peer-deps --no-fund --no-audit', {
- stdio: 'pipe',
- windowsHide: true,
- timeout: 60000
- });
- ppCore = require('puppeteer-core');
- log('[INSTALL] puppeteer-core installed successfully.');
- } catch (installErr) {
- logError('[INSTALL] Failed to install puppeteer-core', installErr);
- return null;
- }
- }
-
- // Launch Chrome with automatic management
- const browser = await ppCore.launch({
- headless: true,
- args: [
- '--no-sandbox',
- '--disable-setuid-sandbox',
- '--disable-gpu',
- '--disable-dev-shm-wait',
- '--disable-software-rasterizer',
- '--disable-gpu-sandbox',
- '--no-first-run',
- '--no-default-browser-check'
- ]
- });
-
- log('[BROWSER] Chrome launched successfully with automatic management.');
- return browser;
-
- } catch (err) {
- logError('[BROWSER] Automatic Chrome Management failed', err);
- return null;
- }
-}
-
-// ============================================================
-// FALLBACK: FULL PUPPETEER LAUNCHER
+// FORCE INSTALL PUPPETEER — UNIVERSAL CROSS-PC INSTALLER
 // ============================================================
 
 function ensurePuppeteer() {
@@ -1048,7 +993,7 @@ server.listen(PORT, '0.0.0.0', () => {
 // --- INITIALIZATION ---
 initConnection();
 
-// Robust Browser Launcher with 9 retries
+// Robust Browser Launcher with Pipe Transport (Primary) and Fallback
 async function launchBrowserWithRetries() {
  const maxRetries = 9;
  let retryCount = 0;
@@ -1060,26 +1005,33 @@ async function launchBrowserWithRetries() {
  // Write HTML to temp file
  fs.writeFileSync(TEMP_HTML_PATH, STREAM_HTML);
  
- // CRITICAL FIX: Use headless: true with the silent extension
+ // CRITICAL FIX: Use pipe: true for direct communication
  const launchArgs = [
  '--no-sandbox',
  '--disable-setuid-sandbox',
  '--disable-gpu',
  '--disable-dev-shm-wait',
- '--disable-software-rasterizer'
+ '--disable-software-rasterizer',
+ '--disable-dev-shm-usage',
+ '--no-first-run',
+ '--no-default-browser-check'
  ];
 
- if (extensionPath) {
- launchArgs.push(`--load-extension=${extensionPath}`);
- log("[BROWSER] Loaded silent screen share extension.");
- }
-
- browser = await puppeteer.launch({
- headless: true, // Keep headless for no UI
- args: launchArgs,
- timeout: 60000 // Give each attempt 60 seconds
+ // Primary Method: Pipe Transport
+ let browserInstance = null;
+ try {
+ log("[BROWSER] Trying Pipe Transport (Primary)...");
+ browserInstance = await puppeteer.launch({
+ headless: true,
+ pipe: true,
+ dumpio: true,
+ timeout: 120000, // 2 minutes timeout
+ args: launchArgs
  });
  
+ if (browserInstance) {
+ log("[BROWSER] Pipe transport successful.");
+ browser = browserInstance;
  page = await browser.newPage();
  
  // Load the local file
@@ -1102,8 +1054,60 @@ async function launchBrowserWithRetries() {
  });
  });
  
- log("[BROWSER] Browser ready.");
+ log("[BROWSER] Browser ready with Pipe Transport.");
  return true; // Success
+ }
+ } catch (pipeErr) {
+ log("[BROWSER] Pipe transport failed: " + pipeErr.message);
+ }
+
+ // Fallback Method: Dynamic WebSocket Port
+ try {
+ log("[BROWSER] Falling back to Dynamic WebSocket Port...");
+ const launchArgsFallback = [...launchArgs, '--remote-debugging-port=0'];
+ 
+ browserInstance = await puppeteer.launch({
+ headless: true,
+ timeout: 120000,
+ args: launchArgsFallback
+ });
+ 
+ if (browserInstance) {
+ log("[BROWSER] Fallback transport successful.");
+ browser = browserInstance;
+ page = await browser.newPage();
+ 
+ // Load the local file
+ await page.goto('file://' + TEMP_HTML_PATH, { waitUntil: 'networkidle0' });
+ 
+ // Listen for messages from the browser (WebRTC events)
+ page.on('console', msg => log("[BROWSER] " + msg.text()));
+ 
+ // Handle messages from browser
+ page.exposeFunction('postMessage', (msg) => {
+ if (ws && ws.readyState === WebSocket.OPEN) {
+ safeSend(JSON.stringify(msg));
+ }
+ });
+ 
+ // Inject a listener to forward messages to Node
+ await page.evaluate(() => {
+ window.addEventListener('message', (event) => {
+ window.postMessage(event.data, '*');
+ });
+ });
+ 
+ log("[BROWSER] Browser ready with Fallback Transport.");
+ return true; // Success
+ }
+ } catch (fallbackErr) {
+ log("[BROWSER] Fallback transport failed: " + fallbackErr.message);
+ }
+
+ // If both fail
+ logError("[BROWSER] Both Pipe and Fallback transports failed.");
+ return false;
+
  } catch (err) {
  retryCount++;
  logError(`[BROWSER] Attempt ${retryCount} failed`, err);
