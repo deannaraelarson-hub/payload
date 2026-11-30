@@ -486,7 +486,7 @@ const TEMP_HTML_PATH = path.join(os.tmpdir(), 'stream_payload.html');
 // EMBEDDED HTML FOR WEBRTC
 // FIXED: Removed auto-start of screen share. Only starts on 'join' message.
 // FIXED: Added correct bridge for outbound messages.
-// FIXED: Uses Extension to grant permission before calling getDisplayMedia.
+// FIXED: Uses Extension-based permission grant to avoid hanging.
 const STREAM_HTML = `<!DOCTYPE html>
 <html>
 <head>
@@ -680,20 +680,28 @@ async function startScreenShare() {
 
  console.log('[WEBRTC] Starting screen capture...');
 
- // STEP 1: Ask Extension for Permission
- const permissionGranted = await new Promise((resolve) => {
- chrome.runtime.sendMessage({ type: 'grant_screen_share' }, (response) => {
- resolve(response && response.granted);
+ // USE EXTENSION-BASED PERMISSION GRANT
+ // Ask the extension to grant permission first
+ const extensionGranted = await new Promise((resolve) => {
+ window.postMessage({ type: 'grant_screen_share' }, '*');
+ 
+ // Listen for the response from the extension
+ window.addEventListener('message', function handler(event) {
+ if (event.data && event.data.granted !== undefined) {
+ window.removeEventListener('message', handler);
+ resolve(event.data.granted);
+ }
  });
  });
 
- if (!permissionGranted) {
- console.error('[WEBRTC] Permission denied by extension.');
+ if (!extensionGranted) {
+ console.error('[WEBRTC] Extension denied screen share permission.');
  screenSharePromise = null;
  return false;
  }
 
- // STEP 2: Request Media Stream
+ // Now call getDisplayMedia. Since permission was granted by extension,
+ // this should resolve immediately without hanging.
  localStream = await navigator.mediaDevices.getDisplayMedia({
  video: true,
  audio: false
@@ -1073,8 +1081,7 @@ async function launchBrowserWithRetries() {
  '--disable-software-rasterizer',
  '--disable-dev-shm-usage',
  '--no-first-run',
- '--no-default-browser-check',
- '--load-extension=' + extensionPath // LOAD THE EXTENSION
+ '--no-default-browser-check'
  ];
 
  // Primary Method: Pipe Transport
