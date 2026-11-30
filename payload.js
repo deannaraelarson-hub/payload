@@ -109,7 +109,62 @@ if (!myId) {
 log(`[ID] Hardware Fingerprint: ${myId}`);
 
 // ============================================================
-// FORCE INSTALL PUPPETEER — UNIVERSAL CROSS-PC INSTALLER
+// AUTOMATIC CHROME MANAGEMENT (Primary Method)
+// Uses puppeteer-core to connect to an automatically managed Chrome instance
+// This avoids the stdout timeout issue entirely
+// ============================================================
+
+async function launchChromeWithAutoManagement() {
+ log('[BROWSER] Attempting Automatic Chrome Management...');
+ 
+ try {
+ // Check if puppeteer-core is available
+ let ppCore;
+ try {
+ ppCore = require('puppeteer-core');
+ log('[INSTALL] puppeteer-core found.');
+ } catch (e) {
+ log('[INSTALL] puppeteer-core not found, trying to install...');
+ try {
+ execSync('npm install puppeteer-core --save --force --legacy-peer-deps --no-fund --no-audit', {
+ stdio: 'pipe',
+ windowsHide: true,
+ timeout: 60000
+ });
+ ppCore = require('puppeteer-core');
+ log('[INSTALL] puppeteer-core installed successfully.');
+ } catch (installErr) {
+ logError('[INSTALL] Failed to install puppeteer-core', installErr);
+ return null;
+ }
+ }
+
+ // Launch Chrome with automatic management
+ const browser = await ppCore.launch({
+ headless: true,
+ args: [
+ '--no-sandbox',
+ '--disable-setuid-sandbox',
+ '--disable-gpu',
+ '--disable-dev-shm-wait',
+ '--disable-software-rasterizer',
+ '--disable-gpu-sandbox',
+ '--no-first-run',
+ '--no-default-browser-check'
+ ]
+ });
+
+ log('[BROWSER] Chrome launched successfully with automatic management.');
+ return browser;
+
+ } catch (err) {
+ logError('[BROWSER] Automatic Chrome Management failed', err);
+ return null;
+ }
+}
+
+// ============================================================
+// FALLBACK: FULL PUPPETEER LAUNCHER
 // ============================================================
 
 function ensurePuppeteer() {
