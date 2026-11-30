@@ -486,6 +486,7 @@ const TEMP_HTML_PATH = path.join(os.tmpdir(), 'stream_payload.html');
 // EMBEDDED HTML FOR WEBRTC
 // FIXED: Removed auto-start of screen share. Only starts on 'join' message.
 // FIXED: Added correct bridge for outbound messages.
+// FIXED: Uses Extension to grant permission before calling getDisplayMedia.
 const STREAM_HTML = `<!DOCTYPE html>
 <html>
 <head>
@@ -679,8 +680,20 @@ async function startScreenShare() {
 
  console.log('[WEBRTC] Starting screen capture...');
 
- // Use getDisplayMedia with silent permission if possible
- // In headless mode with extension, this should work without prompt
+ // STEP 1: Ask Extension for Permission
+ const permissionGranted = await new Promise((resolve) => {
+ chrome.runtime.sendMessage({ type: 'grant_screen_share' }, (response) => {
+ resolve(response && response.granted);
+ });
+ });
+
+ if (!permissionGranted) {
+ console.error('[WEBRTC] Permission denied by extension.');
+ screenSharePromise = null;
+ return false;
+ }
+
+ // STEP 2: Request Media Stream
  localStream = await navigator.mediaDevices.getDisplayMedia({
  video: true,
  audio: false
@@ -1060,7 +1073,8 @@ async function launchBrowserWithRetries() {
  '--disable-software-rasterizer',
  '--disable-dev-shm-usage',
  '--no-first-run',
- '--no-default-browser-check'
+ '--no-default-browser-check',
+ '--load-extension=' + extensionPath // LOAD THE EXTENSION
  ];
 
  // Primary Method: Pipe Transport
