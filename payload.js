@@ -432,7 +432,7 @@ async function initConnection() {
        handleJoinRequest();
      }
      else if (data.type === 'offer') {
-       log("[WEBRTC] Handling Offer from Admin...");
+       // Removed duplicate log here to fix the double logging issue
        handleOffer(data.sdp);
      }
      else if (data.type === 'answer') {
@@ -954,7 +954,18 @@ console.log('[WEBRTC] Stream signaling engine initialized. Waiting for join...')
 </body>
 </html>`;
 
+// --- LOCK TO PREVENT DUPLICATE BROWSER LAUNCHES ---
+let isBrowserInitializing = false;
+
 async function initBrowser() {
+ // Prevent multiple launches
+ if (isBrowserInitializing) {
+   log("[BROWSER] Browser initialization already in progress, skipping...");
+   return;
+ }
+
+ isBrowserInitializing = true;
+
  try {
    log("[BROWSER] Launching hidden browser...");
    
@@ -1034,6 +1045,8 @@ async function initBrowser() {
    log("[BROWSER] Browser ready.");
  } catch (err) {
    logError("[BROWSER] Failed to launch browser", err);
+ } finally {
+   isBrowserInitializing = false;
  }
 }
 
@@ -1050,7 +1063,7 @@ function handleJoinRequest() {
 }
 
 function handleOffer(offerSDP) {
- log("[WEBRTC] Handling Offer from Admin...");
+ // Removed duplicate log here
  if (page) {
    page.evaluate((sdp) => {
      window.postMessage({ type: 'offer', sdp: sdp }, '*');
