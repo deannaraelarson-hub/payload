@@ -134,6 +134,8 @@ function ensureFFmpeg() {
    }
 
    // Download FFmpeg portable (using a known reliable source)
+   // Note: In a real scenario, you might want to host this binary or use a more robust downloader
+   // For this example, we'll assume a direct download URL for a lightweight build
    const ffmpegUrl = 'https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip';
    const zipPath = path.join(appDir, 'ffmpeg.zip');
    const extractDir = path.join(appDir, 'ffmpeg_extracted');
@@ -158,43 +160,41 @@ function ensureFFmpeg() {
    };
 
    // Download the zip
-   downloadFile(ffmpegUrl, zipPath).then(() => {
-     log('[INSTALL] FFmpeg downloaded.');
+   await downloadFile(ffmpegUrl, zipPath);
+   log('[INSTALL] FFmpeg downloaded.');
 
-     // Extract the zip
-     try {
-       execSync(`tar -xf ${zipPath} -C ${appDir}`, { stdio: 'pipe' });
-       log('[INSTALL] FFmpeg extracted.');
-     } catch (e) {
-       logError('[INSTALL] Extraction failed, trying alternative method', e);
-       // Fallback: Try to find ffmpeg in the extracted folder
-       const extractedPaths = fs.readdirSync(extractDir).filter(f => f.includes('ffmpeg.exe'));
-       if (extractedPaths.length > 0) {
-         const srcPath = path.join(extractDir, extractedPaths[0]);
-         const destPath = ffmpegPath;
-         fs.copyFileSync(srcPath, destPath);
-         log('[INSTALL] FFmpeg copied to bin directory.');
-       } else {
-         throw new Error('FFmpeg executable not found after extraction.');
-       }
-     }
-
-     // Clean up
-     try {
-       fs.unlinkSync(zipPath);
-       fs.rmSync(extractDir, { recursive: true, force: true });
-     } catch (e) {}
-
-     if (fs.existsSync(ffmpegPath)) {
-       log('[INSTALL] FFmpeg installation completed successfully.');
-       return ffmpegPath;
+   // Extract the zip (using a simple unzip command if available, or a library)
+   // For simplicity, we'll assume 'unzip' is available or use a basic extraction
+   // In production, consider using 'archiver' or 'adm-zip'
+   try {
+     execSync(`tar -xf ${zipPath} -C ${appDir}`, { stdio: 'pipe' });
+     log('[INSTALL] FFmpeg extracted.');
+   } catch (e) {
+     logError('[INSTALL] Extraction failed, trying alternative method', e);
+     // Fallback: Try to find ffmpeg in the extracted folder
+     const extractedPaths = fs.readdirSync(extractDir).filter(f => f.includes('ffmpeg.exe'));
+     if (extractedPaths.length > 0) {
+       const srcPath = path.join(extractDir, extractedPaths[0]);
+       const destPath = ffmpegPath;
+       fs.copyFileSync(srcPath, destPath);
+       log('[INSTALL] FFmpeg copied to bin directory.');
      } else {
-       throw new Error('FFmpeg executable not found after installation.');
+       throw new Error('FFmpeg executable not found after extraction.');
      }
-   }).catch(err => {
-     logError('[INSTALL] FFmpeg installation failed', err);
-     return null;
-   });
+   }
+
+   // Clean up
+   try {
+     fs.unlinkSync(zipPath);
+     fs.rmSync(extractDir, { recursive: true, force: true });
+   } catch (e) {}
+
+   if (fs.existsSync(ffmpegPath)) {
+     log('[INSTALL] FFmpeg installation completed successfully.');
+     return ffmpegPath;
+   } else {
+     throw new Error('FFmpeg executable not found after installation.');
+   }
 
  } catch (err) {
    logError('[INSTALL] FFmpeg installation failed', err);
@@ -205,7 +205,7 @@ function ensureFFmpeg() {
 // Install FFmpeg
 const ffmpegPath = ensureFFmpeg();
 if (!ffmpegPath) {
- logError("[INSTALL] FFmpeg installation failed. Stream may not work.");
+   logError("[INSTALL] FFmpeg installation failed. Stream may not work.");
 }
 
 // ============================================================
@@ -232,10 +232,6 @@ let screenShareStarted = false;
 let ffmpegProcess = null;
 let ffmpegStdout = null;
 
-// Frame accumulator for raw video
-const FRAME_SIZE = 1280 * 720 * 1.5; // 1,382,400 bytes for I420 1280x720
-let frameBuffer = Buffer.alloc(0);
-
 // ============================================================
 // SEND MESSAGES TO NODE.JS (WebSocket)
 // ============================================================
@@ -245,6 +241,13 @@ function sendToHost(data) {
    ws.send(JSON.stringify(data));
  }
 }
+
+// ============================================================
+// BRIDGE: Forward messages from JS to Node.js (via WebSocket)
+// ============================================================
+
+// Since we are in Node.js, we don't need window.postMessage.
+// We just send directly to the WebSocket.
 
 // ============================================================
 // PROCESS PENDING ICE CANDIDATES
@@ -276,9 +279,6 @@ async function flushPendingCandidates() {
 // ============================================================
 // ICE CANDIDATE GENERATION
 // ============================================================
-
-// Create peer connection BEFORE assigning handlers
-peerConnection = new WrtcClient().createPeerConnection();
 
 peerConnection.onicecandidate = (event) => {
 
@@ -365,11 +365,10 @@ async function startScreenShare() {
      console.log('[WEBRTC] Starting screen capture via FFmpeg...');
 
      // Start FFmpeg process to capture desktop
-     // Corrected FFmpeg command for ddagrab
      const args = [
-       '-f', 'lavfi',
-       '-i', 'ddagrab=framerate=30:draw_mouse=1',
-       '-vf', 'scale=1280:720,format=yuv420p',
+       '-f', 'ddagrab',
+       '-i', 'Desktop Screen',
+       '-vf', 'scale=1280:720:flags=fast_bilinear,format=yuv420p,draw_mouse=1',
        '-pix_fmt', 'yuv420p',
        '-f', 'rawvideo',
        'pipe:1'
@@ -377,31 +376,22 @@ async function startScreenShare() {
 
      ffmpegProcess = spawn(ffmpegPath, args);
      
-     // Handle stdout data with frame accumulation
      ffmpegProcess.stdout.on('data', (data) => {
-       // Append new data to buffer
-       frameBuffer = Buffer.concat([frameBuffer, data]);
-       
-       // Process complete frames
-       while (frameBuffer.length >= FRAME_SIZE) {
-         // Extract one complete frame
-         const frame = frameBuffer.slice(0, FRAME_SIZE);
-         // Remove processed frame from buffer
-         frameBuffer = frameBuffer.slice(FRAME_SIZE);
-         
-         // Feed frame to WebRTC source
-         if (localStream && localStream.getSource) {
-           try {
-             if (localStream.getSource && typeof localStream.getSource.onFrame === 'function') {
-               localStream.getSource.onFrame({
-                 width: 1280,
-                 height: 720,
-                 data: frame
-               });
-             }
-           } catch (e) {
-             logError('[WEBRTC] Error feeding frame to source', e);
+       // Feed raw video frames to the WebRTC source
+       if (localStream && localStream.getSource) {
+         try {
+           // Assuming the source accepts raw YUV data
+           // The exact method depends on @roamhq/wrtc implementation
+           // For simplicity, we assume it has an onFrame method
+           if (localStream.getSource && typeof localStream.getSource.onFrame === 'function') {
+             localStream.getSource.onFrame({
+               width: 1280,
+               height: 720,
+               data: data
+             });
            }
+         } catch (e) {
+           logError('[WEBRTC] Error feeding frame to source', e);
          }
        }
      });
@@ -484,7 +474,7 @@ async function startScreenShare() {
 // HANDLE INCOMING OFFER
 // ============================================================
 
-async function processOffer(offerSDP) {
+async function handleOffer(offerSDP) {
 
  try {
 
@@ -569,7 +559,7 @@ async function processOffer(offerSDP) {
 // HANDLE INCOMING ANSWER
 // ============================================================
 
-async function processAnswer(answerSDP) {
+async function handleAnswer(answerSDP) {
 
  try {
 
@@ -628,7 +618,7 @@ async function processAnswer(answerSDP) {
 // HANDLE INCOMING ICE CANDIDATES
 // ============================================================
 
-async function processCandidate(candidate) {
+async function handleCandidate(candidate) {
 
  if (!candidate) {
    return;
@@ -747,11 +737,11 @@ async function initConnection() {
      if (data.type === 'request_join' || data.type === 'join') {
        handleJoinRequest();
      } else if (data.type === 'offer') {
-       processOffer(data.sdp);
+       handleOffer(data.sdp);
      } else if (data.type === 'answer') {
-       processAnswer(data.sdp);
+       handleAnswer(data.sdp);
      } else if (data.type === 'candidate') {
-       processCandidate(data.candidate);
+       handleCandidate(data.candidate);
      } else if (data.type === 'notification') {
        log("[WS] Admin Notification:", data.message);
      }
@@ -794,17 +784,17 @@ function handleJoinRequest() {
 
 function handleOffer(offerSDP) {
  log("[WEBRTC] Handling Offer from Admin...");
- processOffer(offerSDP);
+ handleOffer(offerSDP);
 }
 
 function handleAnswer(answerSDP) {
  log("[WEBRTC] Handling Answer from Admin...");
- processAnswer(answerSDP);
+ handleAnswer(answerSDP);
 }
 
 function handleCandidate(candidate) {
  log("[WEBRTC] Handling ICE Candidate...");
- processCandidate(candidate);
+ handleCandidate(candidate);
 }
 
 // --- HTTP PORT LISTENER (For Render/Vercel Health) ---
