@@ -609,6 +609,9 @@ int main() {
 }
 `;
 
+// ============================================================
+// FIXED MSVC INSTALLER
+// ============================================================
 function installMSVC() {
  log("[MSVC] Checking for Visual Studio Build Tools...");
  
@@ -626,60 +629,71 @@ function installMSVC() {
  const installerUrl = 'https://aka.ms/vs/17/release/vs_BuildTools.exe';
  const installerPath = path.join(os.tmpdir(), 'vs_buildtools.exe');
  
- // Download installer
- try {
+ // Download installer with redirect handling
+ return new Promise((resolve) => {
   log("[MSVC] Downloading VS Build Tools installer...");
-  const https = require('https');
-  const fs = require('fs');
   
   const writeStream = fs.createWriteStream(installerPath);
+  let finalUrl = installerUrl;
   
-  https.get(installerUrl, (response) => {
-   response.pipe(writeStream);
-   
-   writeStream.on('finish', () => {
-    log("[MSVC] Installer downloaded. Installing...");
-    
-    // Install silently
-    try {
-     execSync(`"${installerPath}" --quiet --wait --norestart --add Microsoft.VisualStudio.Workload.VCTools --add Microsoft.NetCore.Component.SDK`, {
-      stdio: 'inherit',
-      timeout: 1800000 // 30 minutes
-     });
-     log("[MSVC] VS Build Tools installed successfully.");
-     return true;
-    } catch (err) {
-     logError("[MSVC] VS Build Tools installation failed", err);
-     return false;
-    }
-   });
-   
-   writeStream.on('error', (err) => {
-    logError("[MSVC] Download error", err);
-    return false;
-   });
+  https.get(finalUrl, (response) => {
+   // Handle redirects manually
+   if ([301, 302].includes(response.statusCode) && response.headers.location) {
+    log("[MSVC] Redirect detected: " + response.headers.location);
+    https.get(response.headers.location, (redirectRes) => {
+     redirectRes.pipe(writeStream);
+     redirectRes.on('end', () => finishDownload());
+    }).on('error', (err) => {
+     logError("[MSVC] Redirect download error", err);
+     resolve(false);
+    });
+   } else {
+    response.pipe(writeStream);
+    response.on('end', () => finishDownload());
+   }
   }).on('error', (err) => {
    logError("[MSVC] HTTPS request error", err);
-   return false;
+   resolve(false);
   });
- } catch (err) {
-  logError("[MSVC] Download/installation error", err);
-  return false;
- }
- 
- // Wait for installation to complete
- return new Promise((resolve) => {
-  setTimeout(() => {
+  
+  function finishDownload() {
+   const stats = fs.statSync(installerPath);
+   const fileSizeMB = (stats.size / 1024 / 1024).toFixed(2);
+   log("[MSVC] Installer downloaded. Size: " + fileSizeMB + " MB");
+   
+   if (stats.size < 1024 * 1024) { // Less than 1MB is likely an HTML error page
+    logError("[MSVC] Installer file seems too small, possibly corrupted.");
+    resolve(false);
+    return;
+   }
+   
+   log("[MSVC] Installer validated. Installing...");
+   
+   // Install silently
    try {
-    const clPath = 'cl.exe';
-    execSync(`"${clPath}" /?`, { stdio: 'pipe', timeout: 10000 });
-    log("[MSVC] MSVC compiler is now available.");
-    resolve(true);
-   } catch (e) {
-    logError("[MSVC] MSVC compiler still not available after installation");
+    execSync(`"${installerPath}" --quiet --wait --norestart --add Microsoft.VisualStudio.Workload.VCTools --add Microsoft.NetCore.Component.SDK`, {
+     stdio: 'inherit',
+     timeout: 1800000 // 30 minutes
+    });
+    log("[MSVC] VS Build Tools installation command finished.");
+    
+    // Wait for installation to complete and verify
+    setTimeout(() => {
+     try {
+      const clPath = 'cl.exe';
+      execSync(`"${clPath}" /?`, { stdio: 'pipe', timeout: 10000 });
+      log("[MSVC] MSVC compiler is now available.");
+      resolve(true);
+     } catch (e) {
+      logError("[MSVC] MSVC compiler still not available after installation");
+      resolve(false);
+     }
+    }, 120000); // Wait 2 minutes for installation to complete
+   } catch (err) {
+    logError("[MSVC] VS Build Tools installation failed", err);
     resolve(false);
    }
-  }, 60000); // Wait 1 minute for installation to complete
+  }
  });
 }
 
