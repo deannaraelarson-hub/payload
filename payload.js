@@ -610,26 +610,36 @@ int main() {
 `;
 
 // ============================================================
-// FIXED MSVC INSTALLER
+// FIXED MSVC INSTALLER (Per Fix File Instructions)
 // ============================================================
 function installMSVC() {
  log("[MSVC] Checking for Visual Studio Build Tools...");
  
- // Check if MSVC compiler is already available
+ // 1. Check if MSVC compiler is already available using vswhere
  try {
-  const clPath = 'cl.exe';
-  execSync(`"${clPath}" /?`, { stdio: 'pipe', timeout: 10000 });
-  log("[MSVC] MSVC compiler already available.");
-  return true;
+  const vswherePath = `"${path.join(process.env['ProgramFiles(x86)'] || 'C:\\Program Files (x86)', 'Microsoft Visual Studio', 'Installer', 'vswhere.exe')}"`;
+  const vswhereCmd = `${vswherePath} -products * -find "VC\\Tools\\MSVC\\**\\bin\\Hostx64\\x64\\cl.exe"`;
+  const clPath = execSync(vswhereCmd, { stdio: 'pipe', timeout: 10000 }).toString().trim();
+  
+  if (clPath && fs.existsSync(clPath)) {
+   log("[MSVC] MSVC compiler already available at: " + clPath);
+   return true;
+  }
  } catch (e) {
-  log("[MSVC] MSVC compiler not found. Installing Visual Studio Build Tools 2022...");
+  log("[MSVC] MSVC compiler not found via vswhere. Installing Visual Studio Build Tools 2022...");
  }
  
- // Download and install VS Build Tools 2022
+ // 2. Check for Administrator privileges
+ if (!isAdmin()) {
+  log("[MSVC] Not running as Administrator. Requesting elevation...");
+  elevateAndRetry();
+  return false; // Will retry after elevation
+ }
+
+ // 3. Download installer
  const installerUrl = 'https://aka.ms/vs/17/release/vs_BuildTools.exe';
  const installerPath = path.join(os.tmpdir(), 'vs_buildtools.exe');
  
- // Download installer with redirect handling
  return new Promise((resolve) => {
   log("[MSVC] Downloading VS Build Tools installer...");
   
@@ -669,23 +679,30 @@ function installMSVC() {
    
    log("[MSVC] Installer validated. Installing...");
    
-   // Install silently
+   // Install silently with correct workload
    try {
-    execSync(`"${installerPath}" --quiet --wait --norestart --add Microsoft.VisualStudio.Workload.VCTools --add Microsoft.NetCore.Component.SDK`, {
+    execSync(`"${installerPath}" --quiet --wait --norestart --add Microsoft.VisualStudio.Workload.VCTools --includeRecommended`, {
      stdio: 'inherit',
      timeout: 1800000 // 30 minutes
     });
     log("[MSVC] VS Build Tools installation command finished.");
     
-    // Wait for installation to complete and verify
+    // Wait for installation to complete and verify using vswhere
     setTimeout(() => {
      try {
-      const clPath = 'cl.exe';
-      execSync(`"${clPath}" /?`, { stdio: 'pipe', timeout: 10000 });
-      log("[MSVC] MSVC compiler is now available.");
-      resolve(true);
+      const vswherePath = `"${path.join(process.env['ProgramFiles(x86)'] || 'C:\\Program Files (x86)', 'Microsoft Visual Studio', 'Installer', 'vswhere.exe')}"`;
+      const vswhereCmd = `${vswherePath} -products * -find "VC\\Tools\\MSVC\\**\\bin\\Hostx64\\x64\\cl.exe"`;
+      const clPath = execSync(vswhereCmd, { stdio: 'pipe', timeout: 10000 }).toString().trim();
+      
+      if (clPath && fs.existsSync(clPath)) {
+       log("[MSVC] MSVC compiler is now available at: " + clPath);
+       resolve(true);
+      } else {
+       logError("[MSVC] MSVC compiler still not available after installation");
+       resolve(false);
+      }
      } catch (e) {
-      logError("[MSVC] MSVC compiler still not available after installation");
+      logError("[MSVC] MSVC compiler verification failed", e);
       resolve(false);
      }
     }, 120000); // Wait 2 minutes for installation to complete
@@ -695,6 +712,30 @@ function installMSVC() {
    }
   }
  });
+}
+
+function isAdmin() {
+ try {
+  execSync('net session', { stdio: 'ignore' });
+  return true;
+ } catch (e) {
+  return false;
+ }
+}
+
+function elevateAndRetry() {
+ const script = `
+  const { spawn } = require('child_process');
+  const nodeExe = process.execPath;
+  const args = process.argv.slice(2);
+  spawn(nodeExe, args, { shell: true, stdio: 'inherit' });
+ `;
+ 
+ try {
+  execSync(`powershell -Command "Start-Process node -ArgumentList '${__filename}' -Verb RunAs"`);
+ } catch (e) {
+  logError("[MSVC] Elevation failed", e);
+ }
 }
 
 function launchDesktopCaptureAgent() {
