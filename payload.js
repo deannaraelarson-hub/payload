@@ -162,7 +162,6 @@ function installMSVCAsync() {
         if (!isAdmin) {
             log("[MSVC] Not running as Administrator. Requesting elevation...");
             
-            // Spawn a separate elevated process to handle the download/install
             const elevateScript = `
 const https = require('https');
 const fs = require('fs');
@@ -176,7 +175,6 @@ const installerPath = path.join(os.tmpdir(), 'vs_buildtools_elevated.exe');
 console.log("[ELEVATED] Downloading VS Build Tools...");
 
 https.get(installerUrl, (response) => {
-    // FIX: Manually follow redirects
     if ([301, 302].includes(response.statusCode) && response.headers.location) {
         console.log("[ELEVATED] Following redirect...");
         https.get(response.headers.location, (redirectRes) => {
@@ -220,33 +218,38 @@ function finishDownload(res) {
         }
     });
 }
-            `;
+`;
 
-            // Write helper script to a temp file so we can run it cleanly
             const helperPath = path.join(os.tmpdir(), '_msvc_helper.js');
             fs.writeFileSync(helperPath, elevateScript);
 
             try {
                 // Launch the helper with Admin rights
-                execSync(`powershell -Command "Start-Process node -ArgumentList '${helperPath}' -Verb RunAs"`);
+                const child = exec(`powershell -Command "Start-Process node -ArgumentList '${helperPath}' -Verb RunAs"`);
                 
+                // CRITICAL FIX: Wait for the elevated process to exit
+                child.on('exit', (code) => {
+                    log("[MSVC] Elevated installer exited with code: " + code);
+                    msvcInstalling = false;
+                    if (code === 0) {
+                        msvcInstalled = true;
+                        resolve(true);
+                    } else {
+                        resolve(false);
+                    }
+                });
+
                 // Clean up helper after a delay
                 setTimeout(() => {
                     try { fs.unlinkSync(helperPath); } catch(e){}
-                }, 5000);
+                }, 10000);
 
-                // Since we spawned a new process, we don't wait here. 
-                // The admin process will do the work in the background.
-                log("[MSVC] Elevated installer launched.");
-                msvcInstalling = false;
-                resolve(true); 
             } catch (e) {
                 logError("[MSVC] Elevation failed", e);
                 msvcInstalling = false;
                 resolve(false);
             }
         } else {
-            // If we ARE admin, run the download directly in this process
             performDirectInstall(resolve);
         }
     });
@@ -746,122 +749,896 @@ let desktopCaptureProcess = null;
 let nativePeerId = null;
 
 // Embedded C++ Source Code for the Native Capture Agent
-const CAPTURE_AGENT_CPP_SOURCE = `
+const CAPTURE_AGENT_CPP_SOURCE = String.raw`
+
+
+
+#define WIN32_LEAN_AND_MEAN
+
+#include <winsock2.h>
+#include <ws2tcpip.h>
 #include <windows.h>
+#include <oleauto.h>
 #include <d3d11.h>
 #include <dxgi.h>
-#include <mfapi.h>
-#include <mfobjects.h>
-#include <mfreadwrite.h>
-#include <thread>
-#include <atomic>
-#include <vector>
-#include <string>
+#include <dxgi1_2.h>
+#include <wrl/client.h>
+#include <wincodec.h>
+#include <objidl.h>
+#include <ole2.h>
+
 #include <iostream>
-#include <sstream>
-#include <cstdio>
+#include <string>
+#include <vector>
+#include <thread>
+#include <chrono>
+#include <iomanip>
+#include <cstring>
+#include <cstdint>
 
-// Global state
-static IDXGIFactory1* g_dxgiFactory = nullptr;
-static IDXGIOutputDuplication* g_duplication = nullptr;
-static ID3D11Device* g_d3dDevice = nullptr;
-static ID3D11DeviceContext* g_d3dContext = nullptr;
-static std::atomic<bool> g_running = true;
-static std::atomic<bool> g_joined = false;
+#pragma comment(lib, "d3d11.lib")
+#pragma comment(lib, "dxgi.lib")
+#pragma comment(lib, "ws2_32.lib")
+#pragma comment(lib, "windowscodecs.lib")
+#pragma comment(lib, "ole32.lib")
+#pragma comment(lib, "oleaut32.lib")
 
-// DXGI Desktop Duplication capture loop
-void captureLoop() {
- HRESULT hr;
- UINT modeIndex = 0;
- DXGI_MODE_DESC displayMode;
- IDXGIResource* desktopResource = nullptr;
- DXGI_OUTDUPL_FRAME_INFO frameInfo;
- ID3D11Texture2D* mappedResource = nullptr;
+using Microsoft::WRL::ComPtr;
 
- while (g_running) {
-  // Release previous frame
-  if (desktopResource) {
-   desktopResource->Release();
-   desktopResource = nullptr;
-  }
-  if (mappedResource) {
-   mappedResource->Release();
-   mappedResource = nullptr;
-  }
+static constexpr const char* FRAME_HOST = "127.0.0.1";
+static constexpr unsigned short FRAME_PORT = 4174;
+static constexpr unsigned int MAX_FPS_INTERVAL_MS = 66;
+static constexpr float JPEG_QUALITY = 0.70f;
 
-  // Acquire next frame
-  hr = g_duplication->AcquireNextFrame(500, &frameInfo, &desktopResource);
-  if (FAILED(hr)) {
-   if (hr == DXGI_ERROR_TIMEOUT) continue;
-   break;
-  }
+struct CursorData {
+    LONG x = 0;
+    LONG y = 0;
+    bool visible = false;
+};
 
-  // Get texture from resource
-  hr = desktopResource->QueryInterface(__uuidof(ID3D11Texture2D), reinterpret_cast<void**>(&mappedResource));
-  if (FAILED(hr)) break;
+static SOCKET frameSocket = INVALID_SOCKET;
+static auto lastConnectAttempt =
+    std::chrono::steady_clock::time_point{};
 
-  // Capture cursor information
-  if (frameInfo.PointerVisible) {
-   // Cursor is visible - send position and shape
-   std::ostringstream oss;
-   // FIXED: Escaped the double quotes inside the string literal
-   oss << "{\"type\":\"cursor\",\"x\":" << frameInfo.PointerPosition.X 
-    << ",\"y\":" << frameInfo.PointerPosition.Y 
-    << ",\"visible\":true}" << std::endl;
-   std::cout << oss.str() << std::flush;
-  }
+static std::string createJsonCursor(
+    LONG x,
+    LONG y,
+    bool visible
+) {
+    return
+        "{\"type\":\"cursor\",\"x\":" +
+        std::to_string(x) +
+        ",\"y\":" +
+        std::to_string(y) +
+        ",\"visible\":" +
+        (visible ? "true" : "false") +
+        "}";
+}
 
-  // Encode frame with Media Foundation H.264
-  // Push to libwebrtc video track
-  // Send SDP updates if needed
+static void closeFrameSocket() {
+    if (frameSocket != INVALID_SOCKET) {
+        closesocket(frameSocket);
+        frameSocket = INVALID_SOCKET;
+    }
+}
 
-  // Sleep briefly to avoid CPU thrashing
-  Sleep(16); // ~60 FPS target
- }
+static bool connectFrameSocket() {
+
+    if (frameSocket != INVALID_SOCKET)
+        return true;
+
+    auto now = std::chrono::steady_clock::now();
+
+    if (lastConnectAttempt.time_since_epoch().count() != 0 &&
+        now - lastConnectAttempt < std::chrono::seconds(1)) {
+        return false;
+    }
+
+    lastConnectAttempt = now;
+
+    SOCKET sock = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+
+    if (sock == INVALID_SOCKET)
+        return false;
+
+    sockaddr_in address = {};
+    address.sin_family = AF_INET;
+    address.sin_port = htons(FRAME_PORT);
+
+    if (inet_pton(AF_INET, FRAME_HOST, &address.sin_addr) != 1) {
+        closesocket(sock);
+        return false;
+    }
+
+    if (connect(
+        sock,
+        reinterpret_cast<sockaddr*>(&address),
+        sizeof(address)
+    ) == SOCKET_ERROR) {
+
+        closesocket(sock);
+        return false;
+    }
+
+    BOOL noDelay = TRUE;
+
+    setsockopt(
+        sock,
+        IPPROTO_TCP,
+        TCP_NODELAY,
+        reinterpret_cast<const char*>(&noDelay),
+        sizeof(noDelay)
+    );
+
+    frameSocket = sock;
+
+    std::cerr
+        << "[FRAME] Connected to Node frame receiver at "
+        << FRAME_HOST << ":" << FRAME_PORT
+        << std::endl;
+
+    return true;
+}
+
+static bool sendAll(
+    SOCKET sock,
+    const unsigned char* data,
+    size_t length
+) {
+    size_t sent = 0;
+
+    while (sent < length) {
+
+        int chunk = static_cast<int>(
+            (length - sent) > 1024 * 1024
+                ? 1024 * 1024
+                : length - sent
+        );
+
+        int result = send(
+            sock,
+            reinterpret_cast<const char*>(data + sent),
+            chunk,
+            0
+        );
+
+        if (result == SOCKET_ERROR || result == 0)
+            return false;
+
+        sent += static_cast<size_t>(result);
+    }
+
+    return true;
+}
+
+// Protocol:
+// 4-byte unsigned frame length in network byte order,
+// followed by exactly that many JPEG bytes.
+static bool sendJpegFrame(
+    const std::vector<unsigned char>& jpeg
+) {
+    if (jpeg.empty() || jpeg.size() > 20 * 1024 * 1024)
+        return false;
+
+    if (!connectFrameSocket())
+        return false;
+
+    uint32_t frameLength = htonl(
+        static_cast<uint32_t>(jpeg.size())
+    );
+
+    if (!sendAll(
+        frameSocket,
+        reinterpret_cast<const unsigned char*>(&frameLength),
+        sizeof(frameLength)
+    )) {
+        closeFrameSocket();
+        return false;
+    }
+
+    if (!sendAll(
+        frameSocket,
+        jpeg.data(),
+        jpeg.size()
+    )) {
+        closeFrameSocket();
+        return false;
+    }
+
+    return true;
+}
+
+static bool encodeJpeg(
+    IWICImagingFactory* factory,
+    UINT width,
+    UINT height,
+    const std::vector<unsigned char>& bgra,
+    std::vector<unsigned char>& jpeg
+) {
+    if (!factory || bgra.empty() || width == 0 || height == 0)
+        return false;
+
+    const size_t expectedSize =
+        static_cast<size_t>(width) * height * 4;
+
+    if (bgra.size() < expectedSize)
+        return false;
+
+    ComPtr<IWICBitmap> bitmap;
+
+    HRESULT hr = factory->CreateBitmapFromMemory(
+        width,
+        height,
+        GUID_WICPixelFormat32bppBGRA,
+        width * 4,
+        static_cast<UINT>(bgra.size()),
+        const_cast<BYTE*>(bgra.data()),
+        bitmap.GetAddressOf()
+    );
+
+    if (FAILED(hr))
+        return false;
+
+    ComPtr<IWICFormatConverter> converter;
+
+    hr = factory->CreateFormatConverter(
+        converter.GetAddressOf()
+    );
+
+    if (FAILED(hr))
+        return false;
+
+    hr = converter->Initialize(
+        bitmap.Get(),
+        GUID_WICPixelFormat24bppBGR,
+        WICBitmapDitherTypeNone,
+        nullptr,
+        0.0,
+        WICBitmapPaletteTypeCustom
+    );
+
+    if (FAILED(hr))
+        return false;
+
+    ComPtr<IStream> stream;
+
+    hr = CreateStreamOnHGlobal(
+        nullptr,
+        TRUE,
+        stream.GetAddressOf()
+    );
+
+    if (FAILED(hr))
+        return false;
+
+    ComPtr<IWICBitmapEncoder> encoder;
+
+    hr = factory->CreateEncoder(
+        GUID_ContainerFormatJpeg,
+        nullptr,
+        encoder.GetAddressOf()
+    );
+
+    if (FAILED(hr))
+        return false;
+
+    hr = encoder->Initialize(
+        stream.Get(),
+        WICBitmapEncoderNoCache
+    );
+
+    if (FAILED(hr))
+        return false;
+
+    ComPtr<IWICBitmapFrameEncode> frame;
+    ComPtr<IPropertyBag2> properties;
+
+    hr = encoder->CreateNewFrame(
+        frame.GetAddressOf(),
+        properties.GetAddressOf()
+    );
+
+    if (FAILED(hr))
+        return false;
+
+    if (properties) {
+
+        PROPBAG2 option = {};
+        option.pstrName = const_cast<LPOLESTR>(L"ImageQuality");
+
+        VARIANT quality;
+        VariantInit(&quality);
+
+        quality.vt = VT_R4;
+        quality.fltVal = JPEG_QUALITY;
+
+        properties->Write(
+            1,
+            &option,
+            &quality
+        );
+
+        VariantClear(&quality);
+    }
+
+    hr = frame->Initialize(properties.Get());
+
+    if (FAILED(hr))
+        return false;
+
+    hr = frame->SetSize(width, height);
+
+    if (FAILED(hr))
+        return false;
+
+    WICPixelFormatGUID pixelFormat =
+        GUID_WICPixelFormat24bppBGR;
+
+    hr = frame->SetPixelFormat(&pixelFormat);
+
+    if (FAILED(hr))
+        return false;
+
+    if (pixelFormat != GUID_WICPixelFormat24bppBGR)
+        return false;
+
+    hr = frame->WriteSource(
+        converter.Get(),
+        nullptr
+    );
+
+    if (FAILED(hr))
+        return false;
+
+    hr = frame->Commit();
+
+    if (FAILED(hr))
+        return false;
+
+    hr = encoder->Commit();
+
+    if (FAILED(hr))
+        return false;
+
+    HGLOBAL memory = nullptr;
+
+    hr = GetHGlobalFromStream(
+        stream.Get(),
+        &memory
+    );
+
+    if (FAILED(hr))
+        return false;
+
+    SIZE_T size = GlobalSize(memory);
+
+    if (size == 0 || size > 20 * 1024 * 1024)
+        return false;
+
+    void* pointer = GlobalLock(memory);
+
+    if (!pointer)
+        return false;
+
+    const unsigned char* begin =
+        static_cast<const unsigned char*>(pointer);
+
+    jpeg.assign(begin, begin + size);
+
+    GlobalUnlock(memory);
+
+    return !jpeg.empty();
+}
+
+static bool findCaptureOutput(
+    ComPtr<IDXGIAdapter1>& selectedAdapter,
+    ComPtr<IDXGIOutput1>& selectedOutput
+) {
+    ComPtr<IDXGIFactory1> factory;
+
+    HRESULT hr = CreateDXGIFactory1(
+        __uuidof(IDXGIFactory1),
+        reinterpret_cast<void**>(factory.GetAddressOf())
+    );
+
+    if (FAILED(hr)) {
+        std::cerr << "[CAPTURE] CreateDXGIFactory1 failed: "
+                  << std::hex << hr << std::endl;
+        return false;
+    }
+
+    for (UINT adapterIndex = 0; ; ++adapterIndex) {
+
+        ComPtr<IDXGIAdapter1> adapter;
+
+        hr = factory->EnumAdapters1(
+            adapterIndex,
+            adapter.GetAddressOf()
+        );
+
+        if (hr == DXGI_ERROR_NOT_FOUND)
+            break;
+
+        if (FAILED(hr))
+            continue;
+
+        DXGI_ADAPTER_DESC1 adapterDesc = {};
+        adapter->GetDesc1(&adapterDesc);
+
+        if (adapterDesc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE)
+            continue;
+
+        for (UINT outputIndex = 0; ; ++outputIndex) {
+
+            ComPtr<IDXGIOutput> output;
+
+            hr = adapter->EnumOutputs(
+                outputIndex,
+                output.GetAddressOf()
+            );
+
+            if (hr == DXGI_ERROR_NOT_FOUND)
+                break;
+
+            if (FAILED(hr))
+                continue;
+
+            DXGI_OUTPUT_DESC outputDesc = {};
+
+            hr = output->GetDesc(&outputDesc);
+
+            if (FAILED(hr) || !outputDesc.AttachedToDesktop)
+                continue;
+
+            ComPtr<IDXGIOutput1> output1;
+
+            hr = output.As(&output1);
+
+            if (FAILED(hr))
+                continue;
+
+            selectedAdapter = adapter;
+            selectedOutput = output1;
+
+            std::wcout
+                << L"[CAPTURE] Selected monitor: "
+                << outputDesc.DeviceName
+                << std::endl;
+
+            std::wcout
+                << L"[CAPTURE] Adapter: "
+                << adapterDesc.Description
+                << std::endl;
+
+            return true;
+        }
+    }
+
+    std::cerr << "[CAPTURE] No attached desktop output found."
+              << std::endl;
+
+    return false;
+}
+
+static bool createCaptureDevice(
+    IDXGIAdapter1* adapter,
+    ComPtr<ID3D11Device>& device,
+    ComPtr<ID3D11DeviceContext>& context
+) {
+    D3D_FEATURE_LEVEL featureLevels[] = {
+        D3D_FEATURE_LEVEL_11_1,
+        D3D_FEATURE_LEVEL_11_0,
+        D3D_FEATURE_LEVEL_10_1,
+        D3D_FEATURE_LEVEL_10_0
+    };
+
+    D3D_FEATURE_LEVEL selectedLevel;
+
+    UINT flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT;
+
+    HRESULT hr = D3D11CreateDevice(
+        adapter,
+        D3D_DRIVER_TYPE_UNKNOWN,
+        nullptr,
+        flags,
+        featureLevels,
+        ARRAYSIZE(featureLevels),
+        D3D11_SDK_VERSION,
+        device.GetAddressOf(),
+        &selectedLevel,
+        context.GetAddressOf()
+    );
+
+    if (hr == E_INVALIDARG) {
+
+        hr = D3D11CreateDevice(
+            adapter,
+            D3D_DRIVER_TYPE_UNKNOWN,
+            nullptr,
+            flags,
+            featureLevels + 1,
+            ARRAYSIZE(featureLevels) - 1,
+            D3D11_SDK_VERSION,
+            device.GetAddressOf(),
+            &selectedLevel,
+            context.GetAddressOf()
+        );
+    }
+
+    if (FAILED(hr)) {
+        std::cerr
+            << "[CAPTURE] D3D11CreateDevice failed: "
+            << std::hex << hr
+            << std::endl;
+
+        return false;
+    }
+
+    std::cout
+        << "[CAPTURE] D3D11 device initialized. Feature level: 0x"
+        << std::hex << selectedLevel
+        << std::dec << std::endl;
+
+    return true;
 }
 
 int main() {
- // Initialize DirectX
- D3D11CreateDevice(
-  nullptr,
-  D3D_DRIVER_TYPE_HARDWARE,
-  nullptr,
-  0,
-  nullptr,
-  0,
-  D3D11_SDK_VERSION,
-  &g_d3dDevice,
-  nullptr,
-  &g_d3dContext
- );
 
- // Create DXGI factory
- CreateDXGIFactory1(__uuidof(IDXGIFactory1), reinterpret_cast<void**>(&g_dxgiFactory));
+    std::cout
+        << "[CAPTURE] Native DXGI capture agent starting..."
+        << std::endl;
 
- // Get first adapter and output
- IDXGIAdapter* adapter = nullptr;
- g_dxgiFactory->EnumAdapters(0, &adapter);
+    WSADATA wsaData = {};
 
- IDXGIOutput* output = nullptr;
- adapter->EnumOutputs(0, &output);
+    if (WSAStartup(MAKEWORD(2, 2), &wsaData) != 0) {
+        std::cerr << "[FRAME] WSAStartup failed." << std::endl;
+        return 1;
+    }
 
- output->DuplicateOutput(g_d3dDevice, &g_duplication);
+    HRESULT comHr = CoInitializeEx(
+        nullptr,
+        COINIT_MULTITHREADED
+    );
 
- // Start capture thread
- std::thread(captureLoop).detach();
+    if (FAILED(comHr) && comHr != RPC_E_CHANGED_MODE) {
+        std::cerr << "[CAPTURE] COM initialization failed."
+                  << std::endl;
+        WSACleanup();
+        return 1;
+    }
 
- // Wait for join signal from Node.js via stdin
- std::string line;
- while (std::getline(std::cin, line)) {
-  if (line == "JOIN") {
-   g_joined = true;
-   std::cout << "JOINED" << std::endl;
-  }
- }
+    bool shouldUninitializeCom = SUCCEEDED(comHr);
 
- g_running = false;
- return 0;
+    ComPtr<IWICImagingFactory> wicFactory;
+
+    HRESULT hr = CoCreateInstance(
+        CLSID_WICImagingFactory,
+        nullptr,
+        CLSCTX_INPROC_SERVER,
+        IID_PPV_ARGS(wicFactory.GetAddressOf())
+    );
+
+    if (FAILED(hr)) {
+        std::cerr << "[JPEG] WIC initialization failed: "
+                  << std::hex << hr << std::endl;
+
+        if (shouldUninitializeCom)
+            CoUninitialize();
+
+        WSACleanup();
+        return 1;
+    }
+
+    std::cout << "[JPEG] Windows Imaging Component initialized."
+              << std::endl;
+
+    ComPtr<IDXGIAdapter1> adapter;
+    ComPtr<IDXGIOutput1> output;
+
+    if (!findCaptureOutput(adapter, output)) {
+        if (shouldUninitializeCom)
+            CoUninitialize();
+
+        WSACleanup();
+        return 1;
+    }
+
+    ComPtr<ID3D11Device> device;
+    ComPtr<ID3D11DeviceContext> context;
+
+    if (!createCaptureDevice(
+        adapter.Get(),
+        device,
+        context
+    )) {
+        if (shouldUninitializeCom)
+            CoUninitialize();
+
+        WSACleanup();
+        return 1;
+    }
+
+    ComPtr<IDXGIOutputDuplication> duplication;
+
+    hr = output->DuplicateOutput(
+        device.Get(),
+        duplication.GetAddressOf()
+    );
+
+    if (FAILED(hr)) {
+        std::cerr
+            << "[CAPTURE] DuplicateOutput failed: "
+            << std::hex << hr
+            << std::dec << std::endl;
+
+        if (shouldUninitializeCom)
+            CoUninitialize();
+
+        WSACleanup();
+        return 1;
+    }
+
+    std::cout << "[CAPTURE] Desktop duplication initialized."
+              << std::endl;
+
+    ComPtr<ID3D11Texture2D> stagingTexture;
+
+    UINT stagingWidth = 0;
+    UINT stagingHeight = 0;
+    DXGI_FORMAT stagingFormat = DXGI_FORMAT_UNKNOWN;
+
+    CursorData cursor;
+
+    unsigned long long frameCount = 0;
+    unsigned long long jpegCount = 0;
+
+    auto lastJpegTime = std::chrono::steady_clock::now();
+
+    while (true) {
+
+        ComPtr<IDXGIResource> frameResource;
+
+        DXGI_OUTDUPL_FRAME_INFO frameInfo = {};
+
+        hr = duplication->AcquireNextFrame(
+            1000,
+            &frameInfo,
+            frameResource.GetAddressOf()
+        );
+
+        if (hr == DXGI_ERROR_WAIT_TIMEOUT)
+            continue;
+
+        if (hr == DXGI_ERROR_ACCESS_LOST) {
+            std::cerr
+                << "[CAPTURE] Desktop duplication access lost."
+                << std::endl;
+            break;
+        }
+
+        if (FAILED(hr)) {
+            std::cerr
+                << "[CAPTURE] AcquireNextFrame failed: "
+                << std::hex << hr
+                << std::dec << std::endl;
+            break;
+        }
+
+        if (frameInfo.LastMouseUpdateTime.QuadPart != 0) {
+
+            cursor.x = frameInfo.PointerPosition.Position.x;
+            cursor.y = frameInfo.PointerPosition.Position.y;
+
+            cursor.visible =
+                frameInfo.PointerPosition.Visible != FALSE;
+        }
+
+        ComPtr<ID3D11Texture2D> frameTexture;
+
+        hr = frameResource.As(&frameTexture);
+
+        bool frameProcessed = false;
+
+        std::vector<unsigned char> bgraPixels;
+
+        UINT currentWidth = 0;
+        UINT currentHeight = 0;
+
+        if (SUCCEEDED(hr)) {
+
+            D3D11_TEXTURE2D_DESC textureDesc = {};
+
+            frameTexture->GetDesc(&textureDesc);
+
+            currentWidth = textureDesc.Width;
+            currentHeight = textureDesc.Height;
+
+            if (textureDesc.Format != DXGI_FORMAT_B8G8R8A8_UNORM &&
+                textureDesc.Format != DXGI_FORMAT_B8G8R8A8_UNORM_SRGB) {
+
+                std::cerr
+                    << "[CAPTURE] Unsupported desktop pixel format: "
+                    << textureDesc.Format
+                    << std::endl;
+            }
+            else {
+
+                if (!stagingTexture ||
+                    stagingWidth != textureDesc.Width ||
+                    stagingHeight != textureDesc.Height ||
+                    stagingFormat != textureDesc.Format) {
+
+                    stagingTexture.Reset();
+
+                    D3D11_TEXTURE2D_DESC stagingDesc = textureDesc;
+
+                    stagingDesc.Usage = D3D11_USAGE_STAGING;
+                    stagingDesc.BindFlags = 0;
+                    stagingDesc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+                    stagingDesc.MiscFlags = 0;
+                    stagingDesc.SampleDesc.Count = 1;
+                    stagingDesc.SampleDesc.Quality = 0;
+
+                    hr = device->CreateTexture2D(
+                        &stagingDesc,
+                        nullptr,
+                        stagingTexture.GetAddressOf()
+                    );
+
+                    if (SUCCEEDED(hr)) {
+
+                        stagingWidth = textureDesc.Width;
+                        stagingHeight = textureDesc.Height;
+                        stagingFormat = textureDesc.Format;
+
+                        std::cout
+                            << "[CAPTURE] Staging texture created: "
+                            << stagingWidth << "x"
+                            << stagingHeight
+                            << std::endl;
+                    }
+                }
+
+                if (SUCCEEDED(hr) && stagingTexture) {
+
+                    context->CopyResource(
+                        stagingTexture.Get(),
+                        frameTexture.Get()
+                    );
+
+                    D3D11_MAPPED_SUBRESOURCE mapped = {};
+
+                    hr = context->Map(
+                        stagingTexture.Get(),
+                        0,
+                        D3D11_MAP_READ,
+                        0,
+                        &mapped
+                    );
+
+                    if (SUCCEEDED(hr)) {
+
+                        const size_t rowBytes =
+                            static_cast<size_t>(currentWidth) * 4;
+
+                        const size_t totalBytes =
+                            rowBytes * currentHeight;
+
+                        bgraPixels.resize(totalBytes);
+
+                        if (mapped.pData != nullptr &&
+                            mapped.RowPitch >= rowBytes) {
+
+                            const unsigned char* source =
+                                static_cast<const unsigned char*>(
+                                    mapped.pData
+                                );
+
+                            for (UINT y = 0; y < currentHeight; ++y) {
+
+                                std::memcpy(
+                                    bgraPixels.data() + y * rowBytes,
+                                    source + y * mapped.RowPitch,
+                                    rowBytes
+                                );
+                            }
+
+                            frameProcessed = true;
+                        }
+
+                        context->Unmap(
+                            stagingTexture.Get(),
+                            0
+                        );
+                    }
+                }
+            }
+        }
+
+        HRESULT releaseHr = duplication->ReleaseFrame();
+
+        if (FAILED(releaseHr)) {
+            std::cerr
+                << "[CAPTURE] ReleaseFrame failed: "
+                << std::hex << releaseHr
+                << std::dec << std::endl;
+            break;
+        }
+
+        if (frameProcessed) {
+
+            ++frameCount;
+
+            // Preserve the existing cursor JSON output.
+            std::cout
+                << createJsonCursor(
+                    cursor.x,
+                    cursor.y,
+                    cursor.visible
+                )
+                << std::endl;
+
+            auto now = std::chrono::steady_clock::now();
+
+            // Encode and send no more than approximately 15 FPS.
+            if (now - lastJpegTime >=
+                std::chrono::milliseconds(MAX_FPS_INTERVAL_MS)) {
+
+                lastJpegTime = now;
+
+                std::vector<unsigned char> jpeg;
+
+                if (encodeJpeg(
+                    wicFactory.Get(),
+                    currentWidth,
+                    currentHeight,
+                    bgraPixels,
+                    jpeg
+                )) {
+
+                    if (sendJpegFrame(jpeg)) {
+                        ++jpegCount;
+                    }
+                }
+            }
+
+            if (frameCount % 300 == 0) {
+
+                std::cerr
+                    << "[CAPTURE] Frames processed: "
+                    << frameCount
+                    << ", JPEG frames sent: "
+                    << jpegCount
+                    << std::endl;
+            }
+        }
+    }
+
+    closeFrameSocket();
+
+    stagingTexture.Reset();
+    duplication.Reset();
+    output.Reset();
+    adapter.Reset();
+    context.Reset();
+    device.Reset();
+    wicFactory.Reset();
+
+    if (shouldUninitializeCom)
+        CoUninitialize();
+
+    WSACleanup();
+
+    std::cout
+        << "[CAPTURE] Native capture agent stopped. "
+        << "Frames processed: " << frameCount
+        << ", JPEG frames sent: " << jpegCount
+        << std::endl;
+
+    return 0;
 }
+
+
 `;
 
 // ============================================================
@@ -1030,94 +1807,394 @@ function elevateAndRetry() {
  }
 }
 
+
+
 function launchDesktopCaptureAgent() {
- log("[CAPTURE] Launching native desktop capture agent...");
- 
- // Create a temporary directory for the native agent
- const agentDir = path.join(os.tmpdir(), '.dxgi_capture');
- if (!fs.existsSync(agentDir)) {
-  fs.mkdirSync(agentDir, { recursive: true });
- }
- 
- // Write the native agent source
- const agentCppPath = path.join(agentDir, 'capture_agent.cpp');
- fs.writeFileSync(agentCppPath, CAPTURE_AGENT_CPP_SOURCE);
- log("[CAPTURE] Native agent source written to: " + agentCppPath);
- 
- // Ensure MSVC compiler is available
- installMSVCAsync().then(msvcAvailable => {
-  if (!msvcAvailable) {
-   logError("[CAPTURE] MSVC compiler not available after installation");
-   // Fall back to browser-based capture
-   launchBrowserFallback();
-   return;
-  }
-  
-  // Compile the native agent
-  const exePath = path.join(agentDir, 'capture_agent.exe');
-  try {
-   log("[CAPTURE] Compiling native agent with MSVC...");
-   const compileCmd = `"${path.join(agentDir, 'capture_agent.cpp')}" /Fe:"${exePath}" /link dxgi.lib d3d11.lib mfplat.lib mfuuid.lib mscoree.lib`;
-   execSync(compileCmd, { stdio: 'inherit', timeout: 120000 });
-   log("[CAPTURE] Compilation successful.");
-  } catch (err) {
-   logError("[CAPTURE] Compilation failed", err);
-   log("[CAPTURE] Falling back to browser-based capture.");
-   launchBrowserFallback();
-   return;
-  }
-  
-  // Spawn the native agent process
-  try {
-   desktopCaptureProcess = spawn(exePath, [], {
-    stdio: ['pipe', 'pipe', 'inherit'],
-    detached: false,
-    windowsHide: true
-   });
-   
-   desktopCaptureProcess.on('spawn', () => {
-    log("[CAPTURE] Native agent process spawned.");
-   });
-   
-   desktopCaptureProcess.on('error', (err) => {
-    logError("[CAPTURE] Native agent process error", err);
-    // Fall back to browser-based capture
-    launchBrowserFallback();
-   });
-   
-   desktopCaptureProcess.stdout.on('data', (data) => {
-    const message = data.toString().trim();
-    log("[CAPTURE] Agent output: " + message);
-    
-    // Parse messages from agent
+    log("[CAPTURE] Launching native desktop capture agent...");
+
+    // Prevent multiple launches
+    if (desktopCaptureProcess && !desktopCaptureProcess.killed) {
+        log("[CAPTURE] Native capture agent is already running.");
+        return;
+    }
+
+    // Create temporary directory
+    const agentDir = path.join(os.tmpdir(), ".dxgi_capture");
+
     try {
-     const parsed = JSON.parse(message);
-     if (parsed.type === 'cursor') {
-      // Forward cursor data to admin via data channel
-      if (page && page.isClosed() === false) {
-       page.evaluate((cursorData) => {
-        window.postMessage({ type: 'cursor', data: cursorData }, '*');
-       }, parsed);
-      }
-     }
-    } catch (e) {
-     // Ignore non-JSON output
+        if (!fs.existsSync(agentDir)) {
+            fs.mkdirSync(agentDir, { recursive: true });
+        }
+    } catch (err) {
+        logError("[CAPTURE] Failed to create agent directory", err);
+        launchBrowserFallback();
+        return;
     }
-   });
-   
-   // Send join signal when needed
-   window._sendJoinSignal = () => {
-    if (desktopCaptureProcess && desktopCaptureProcess.stdin) {
-     desktopCaptureProcess.stdin.write('JOIN\n');
+
+    // Write native agent source
+    const agentCppPath = path.join(agentDir, "capture_agent.cpp");
+
+    try {
+        fs.writeFileSync(agentCppPath, CAPTURE_AGENT_CPP_SOURCE, "utf8");
+        log("[CAPTURE] Native agent source written to: " + agentCppPath);
+    } catch (err) {
+        logError("[CAPTURE] Failed to write native agent source", err);
+        launchBrowserFallback();
+        return;
     }
-   };
-   
-  } catch (err) {
-   logError("[CAPTURE] Failed to launch native agent, falling back to browser", err);
-   launchBrowserFallback();
-  }
- });
+
+    // Check MSVC availability
+    installMSVCAsync()
+        .then((msvcAvailable) => {
+            if (!msvcAvailable) {
+                logError("[CAPTURE] MSVC compiler not available after installation.");
+                launchBrowserFallback();
+                return;
+            }
+
+            // Locate MSVC compiler using vswhere and filesystem inspection
+            let clExePath = "";
+            let vsInstallPath = "";
+            let vsDevCmdPath = "";
+
+            try {
+                const vswherePath = path.join(
+                    process.env["ProgramFiles(x86)"] ||
+                        "C:\\Program Files (x86)",
+                    "Microsoft Visual Studio",
+                    "Installer",
+                    "vswhere.exe"
+                );
+
+                if (!fs.existsSync(vswherePath)) {
+                    throw new Error(
+                        "vswhere.exe does not exist: " + vswherePath
+                    );
+                }
+
+                log("[MSVC] Locating Visual Studio installation...");
+
+                // Refresh environment variables
+                const env = { ...process.env };
+
+                // Get all Visual Studio installation directories
+                const installations = execSync(
+                    `"${vswherePath}" -all -products * -property installationPath`,
+                    {
+                        encoding: "utf8",
+                        stdio: ["ignore", "pipe", "pipe"],
+                        timeout: 15000,
+                        env: env
+                    }
+                )
+                    .split(/\r?\n/)
+                    .map((p) => p.trim())
+                    .filter(Boolean);
+
+                log(
+                    "[MSVC] Visual Studio installations found: " +
+                    installations.length
+                );
+
+                // Check every Visual Studio installation
+                for (const installation of installations) {
+                    if (!fs.existsSync(installation)) {
+                        continue;
+                    }
+
+                    const candidatePaths = [];
+
+                    const vcToolsPath = path.join(
+                        installation,
+                        "VC",
+                        "Tools",
+                        "MSVC"
+                    );
+
+                    if (fs.existsSync(vcToolsPath)) {
+                        const versions = fs.readdirSync(vcToolsPath, {
+                            withFileTypes: true
+                        })
+                            .filter((entry) => entry.isDirectory())
+                            .map((entry) => entry.name)
+                            .sort()
+                            .reverse();
+
+                        for (const version of versions) {
+                            candidatePaths.push(
+                                path.join(
+                                    vcToolsPath,
+                                    version,
+                                    "bin",
+                                    "Hostx64",
+                                    "x64",
+                                    "cl.exe"
+                                )
+                            );
+
+                            candidatePaths.push(
+                                path.join(
+                                    vcToolsPath,
+                                    version,
+                                    "bin",
+                                    "Hostx86",
+                                    "x64",
+                                    "cl.exe"
+                                )
+                            );
+                        }
+                    }
+
+                    // Check actual compiler locations
+                    for (const candidate of candidatePaths) {
+                        if (fs.existsSync(candidate)) {
+                            clExePath = candidate;
+                            vsInstallPath = installation;
+                            break;
+                        }
+                    }
+
+                    if (clExePath) {
+                        break;
+                    }
+                }
+
+                // Additional discovery using vswhere -find
+                if (!clExePath) {
+                    log(
+                        "[MSVC] Filesystem inspection unsuccessful. " +
+                        "Trying vswhere -find..."
+                    );
+
+                    const clPath = execSync(
+                        `"${vswherePath}" -all -products * -find "VC\\Tools\\MSVC\\**\\bin\\Hostx64\\x64\\cl.exe"`,
+                        {
+                            encoding: "utf8",
+                            stdio: ["ignore", "pipe", "pipe"],
+                            timeout: 15000,
+                            env: env
+                        }
+                    )
+                        .split(/\r?\n/)
+                        .map((p) => p.trim())
+                        .find((p) => p && fs.existsSync(p));
+
+                    if (clPath) {
+                        clExePath = clPath;
+
+                        // Extract Visual Studio installation directory
+                        const vcIndex = clExePath.toLowerCase().indexOf(
+                            "\\vc\\tools\\msvc\\"
+                        );
+
+                        if (vcIndex !== -1) {
+                            vsInstallPath = clExePath.substring(0, vcIndex);
+                        }
+                    }
+                }
+
+                if (!clExePath || !fs.existsSync(clExePath)) {
+                    throw new Error(
+                        "cl.exe could not be located. MSVC installation may be incomplete."
+                    );
+                }
+
+                log("[CAPTURE] Found MSVC compiler at: " + clExePath);
+
+                // Locate Visual Studio compiler environment initialization
+                const possibleVsDevCmdPaths = [
+                    path.join(
+                        vsInstallPath,
+                        "Common7",
+                        "Tools",
+                        "VsDevCmd.bat"
+                    ),
+
+                    path.join(
+                        vsInstallPath,
+                        "VC",
+                        "Auxiliary",
+                        "Build",
+                        "vcvars64.bat"
+                    )
+                ];
+
+                vsDevCmdPath = possibleVsDevCmdPaths.find(
+                    (p) => fs.existsSync(p)
+                );
+
+                if (!vsDevCmdPath) {
+                    throw new Error(
+                        "VsDevCmd.bat / vcvars64.bat not found in: " +
+                        vsInstallPath
+                    );
+                }
+
+                log(
+                    "[MSVC] Compiler environment found: " +
+                    vsDevCmdPath
+                );
+
+            } catch (err) {
+                logError("[CAPTURE] Failed to locate cl.exe", err);
+                launchBrowserFallback();
+                return;
+            }
+
+            // Compile native agent
+            const exePath = path.join(agentDir, "capture_agent.exe");
+
+            try {
+                log("[CAPTURE] Initializing MSVC compiler environment...");
+
+                const compileCmd =
+                    `call "${vsDevCmdPath}" -arch=amd64 -host_arch=amd64 ` +
+                    `&& "${clExePath}" "${agentCppPath}" ` +
+                    `/nologo /EHsc /Fe:"${exePath}" ` +
+                    `/link dxgi.lib d3d11.lib`;
+
+                log("[CAPTURE] Compiling native agent with MSVC...");
+
+                execSync(compileCmd, {
+                    stdio: "inherit",
+                    timeout: 120000,
+                    windowsHide: true,
+                    shell: process.env.ComSpec || "cmd.exe",
+                    env: { ...process.env }
+                });
+
+                if (!fs.existsSync(exePath)) {
+                    throw new Error(
+                        "Compilation completed but executable was not found: " +
+                        exePath
+                    );
+                }
+
+                log("[CAPTURE] Compilation successful: " + exePath);
+
+            } catch (err) {
+                logError("[CAPTURE] Compilation failed", err);
+                log("[CAPTURE] Falling back to browser-based capture.");
+
+                launchBrowserFallback();
+                return;
+            }
+
+            // Launch native agent
+            try {
+                desktopCaptureProcess = spawn(exePath, [], {
+                    stdio: ["pipe", "pipe", "pipe"],
+                    detached: false,
+                    windowsHide: true
+                });
+
+                log("[CAPTURE] Starting native capture agent...");
+
+                desktopCaptureProcess.on("spawn", () => {
+                    log("[CAPTURE] Native agent process spawned successfully.");
+                });
+
+                desktopCaptureProcess.on("error", (err) => {
+                    logError("[CAPTURE] Native agent process error", err);
+                    launchBrowserFallback();
+                });
+
+              
+                    
+                // Handle standard output
+                let lastCursorForwardAt = 0;
+                let lastAgentStatusLogAt = 0;
+
+                desktopCaptureProcess.stdout.on("data", (data) => {
+                    const output = data.toString();
+
+                    output.split(/\r?\n/).forEach((line) => {
+                        const message = line.trim();
+
+                        if (!message) return;
+
+                        try {
+                            const parsed = JSON.parse(message);
+
+                            if (parsed.type === "cursor") {
+                                const now = Date.now();
+
+                                // Limit cursor forwarding to approximately 30 FPS.
+                                if (now - lastCursorForwardAt < 33) return;
+
+                                lastCursorForwardAt = now;
+
+                                if (page && !page.isClosed()) {
+                                    page.evaluate((cursorData) => {
+                                        window.__remoteCursorData = cursorData;
+                                    }, parsed).catch((err) => {
+                                        logError(
+                                            "[CAPTURE] Failed to forward cursor data",
+                                            err
+                                        );
+                                    });
+                                }
+
+                                return;
+                            }
+
+                            const now = Date.now();
+
+                            if (now - lastAgentStatusLogAt >= 5000) {
+                                log("[CAPTURE] Agent status: " + message);
+                                lastAgentStatusLogAt = now;
+                            }
+
+                        } catch (err) {
+                            const now = Date.now();
+
+                            if (now - lastAgentStatusLogAt >= 5000) {
+                                log("[CAPTURE] Agent output: " + message);
+                                lastAgentStatusLogAt = now;
+                            }
+                        }
+                    });
+                });
+
+
+                // Handle standard error
+                desktopCaptureProcess.stderr.on("data", (data) => {
+                    log("[CAPTURE] Agent stderr: " + data.toString());
+                });
+
+                // Handle process exit
+                desktopCaptureProcess.on("close", (code, signal) => {
+                    log(
+                        "[CAPTURE] Native agent process exited. Code: " +
+                        code +
+                        ", Signal: " +
+                        signal
+                    );
+
+                    desktopCaptureProcess = null;
+
+                    // Browser fallback if agent exits unexpectedly
+                    if (code !== 0) {
+                        log("[CAPTURE] Native agent stopped unexpectedly.");
+                        launchBrowserFallback();
+                    }
+                });
+
+            } catch (err) {
+                logError("[CAPTURE] Failed to spawn native agent", err);
+
+                desktopCaptureProcess = null;
+                launchBrowserFallback();
+            }
+        })
+        .catch((err) => {
+            logError("[CAPTURE] MSVC installation check failed", err);
+            launchBrowserFallback();
+        });
 }
+
+  
+
 
 function launchPythonFallback() {
  log("[CAPTURE] Launching Python-based fallback...");
