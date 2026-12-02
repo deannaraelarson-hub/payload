@@ -804,6 +804,7 @@ void captureLoop() {
   if (frameInfo.PointerVisible) {
    // Cursor is visible - send position and shape
    std::ostringstream oss;
+   // FIXED: Escaped the double quotes inside the string literal
    oss << "{\"type\":\"cursor\",\"x\":" << frameInfo.PointerPosition.X 
     << ",\"y\":" << frameInfo.PointerPosition.Y 
     << ",\"visible\":true}" << std::endl;
