@@ -1031,79 +1031,133 @@ function elevateAndRetry() {
 }
 
 function launchDesktopCaptureAgent() {
- log("[CAPTURE] Launching native desktop capture agent...");
- 
- // Create a temporary directory for the native agent
- const agentDir = path.join(os.tmpdir(), '.dxgi_capture');
- if (!fs.existsSync(agentDir)) {
-  fs.mkdirSync(agentDir, { recursive: true });
- }
- 
- // Write the native agent source
- const agentCppPath = path.join(agentDir, 'capture_agent.cpp');
- fs.writeFileSync(agentCppPath, CAPTURE_AGENT_CPP_SOURCE);
- log("[CAPTURE] Native agent source written to: " + agentCppPath);
- 
- // Ensure MSVC compiler is available
- installMSVCAsync().then(msvcAvailable => {
-  if (!msvcAvailable) {
-   logError("[CAPTURE] MSVC compiler not available after installation");
-   // Fall back to browser-based capture
-   launchBrowserFallback();
-   return;
-  }
-  
-  // Compile the native agent
-  const exePath = path.join(agentDir, 'capture_agent.exe');
-  try {
-   log("[CAPTURE] Compiling native agent with MSVC...");
-   const compileCmd = `"${path.join(agentDir, 'capture_agent.cpp')}" /Fe:"${exePath}" /link dxgi.lib d3d11.lib mfplat.lib mfuuid.lib mscoree.lib`;
-   execSync(compileCmd, { stdio: 'inherit', timeout: 120000 });
-   log("[CAPTURE] Compilation successful.");
-  } catch (err) {
-   logError("[CAPTURE] Compilation failed", err);
-   log("[CAPTURE] Falling back to browser-based capture.");
-   launchBrowserFallback();
-   return;
-  }
-  
-  // Spawn the native agent process
-  try {
-   desktopCaptureProcess = spawn(exePath, [], {
-    stdio: ['pipe', 'pipe', 'inherit'],
-    detached: false,
-    windowsHide: true
-   });
-   
-   desktopCaptureProcess.on('spawn', () => {
-    log("[CAPTURE] Native agent process spawned.");
-   });
-   
-   desktopCaptureProcess.on('error', (err) => {
-    logError("[CAPTURE] Native agent process error", err);
-    // Fall back to browser-based capture
-    launchBrowserFallback();
-   });
-   
-   desktopCaptureProcess.stdout.on('data', (data) => {
-    const message = data.toString().trim();
-    log("[CAPTURE] Agent output: " + message);
-    
-    // Parse messages from agent
-    try {
-     const parsed = JSON.parse(message);
-     if (parsed.type === 'cursor') {
-      // Forward cursor data to admin via data channel
-      if (page && page.isClosed() === false) {
-       page.evaluate((cursorData) => {
-        window.postMessage({ type: 'cursor', data: cursorData }, '*');
-       }, parsed);
-      }
-     }
-    } catch (e) {
-     // Ignore non-JSON output
+    log("[CAPTURE] Launching native desktop capture agent...");
+
+    // Create a temporary directory for the native agent
+    const agentDir = path.join(os.tmpdir(), '.dxgi_capture');
+    if (!fs.existsSync(agentDir)) {
+        fs.mkdirSync(agentDir, { recursive: true });
     }
-   });
+
+    // Write the native agent source
+    const agentCppPath = path.join(agentDir, 'capture_agent.cpp');
+    fs.writeFileSync(agentCppPath, CAPTURE_AGENT_CPP_SOURCE);
+    log("[CAPTURE] Native agent source written to: " + agentCppPath);
+
+    // Ensure MSVC compiler is available
+    installMSVCAsync().then(msvcAvailable => {
+        if (!msvcAvailable) {
+            logError("[CAPTURE] MSVC compiler not available after installation");
+            // Fall back to browser-based capture
+            launchBrowserFallback();
+            return;
+        }
+
+        // Find the actual path to cl.exe using vswhere
+        let clPath = null;
+        try {
+            const vswherePath = `"${path.join(process.env['ProgramFiles(x86)'] || 'C:\\Program Files (x86)', 'Microsoft Visual Studio', 'Installer', 'vswhere.exe')}"`;
+            const vswhereCmd = `${vswherePath} -products * -find "VC\\Tools\\MSVC\\**\\bin\\Hostx64\\x64\\cl.exe"`;
+            const output = execSync(vswhereCmd, { stdio: 'pipe', timeout: 10000 }).toString().trim();
+            
+            if (output && fs.existsSync(output)) {
+                clPath = output;
+                log("[CAPTURE] Found MSVC compiler at: " + clPath);
+            } else {
+                throw new Error("vswhere did not return a valid cl.exe path");
+            }
+        } catch (e) {
+            logError("[CAPTURE] Could not locate cl.exe via vswhere", e);
+            launchBrowserFallback();
+            return;
+        }
+
+        // Determine the path to vcvars64.bat to set up environment variables
+        const vcVarsPath = path.join(path.dirname(clPath), '..', '..', 'Auxiliary', 'Build', 'vcvars64.bat');
+        
+        // The executable we want to produce
+        const exePath = path.join(agentDir, 'capture_agent.exe');
+
+        try {
+            log("[CAPTURE] Compiling native agent with MSVC...");
+            
+            // We need to run cl.exe inside a shell that has the VS environment loaded.
+            // We do this by running cmd.exe /c "call vcvars64.bat && cl.exe ..."
+            const compileCmd = `cmd /c "${vcVarsPath} && cl.exe /Fe:"${exePath}" "${agentCppPath}" /link dxgi.lib d3d11.lib mfplat.lib mfuuid.lib mscoree.lib /OUT:"${exePath}"`;
+            
+            execSync(compileCmd, { 
+                stdio: 'inherit', 
+                timeout: 120000,
+                cwd: agentDir
+            });
+
+            // Verify the executable was actually created
+            if (!fs.existsSync(exePath)) {
+                throw new Error("Compilation finished but executable was not found at " + exePath);
+            }
+
+            const stats = fs.statSync(exePath);
+            log("[CAPTURE] Compilation successful. Executable size: " + (stats.size / 1024).toFixed(2) + " KB");
+
+        } catch (err) {
+            logError("[CAPTURE] Compilation failed", err);
+            log("[CAPTURE] Falling back to browser-based capture.");
+            launchBrowserFallback();
+            return;
+        }
+
+        // Spawn the native agent process
+        try {
+            desktopCaptureProcess = spawn(exePath, [], {
+                stdio: ['pipe', 'pipe', 'inherit'], // stdin, stdout, stderr
+                detached: false,
+                windowsHide: true
+            });
+
+            desktopCaptureProcess.on('spawn', () => {
+                log("[CAPTURE] Native agent process spawned (PID: " + desktopCaptureProcess.pid + ").");
+            });
+
+            desktopCaptureProcess.on('error', (err) => {
+                logError("[CAPTURE] Native agent process error", err);
+                // Fall back to browser-based capture
+                launchBrowserFallback();
+            });
+
+            desktopCaptureProcess.stdout.on('data', (data) => {
+                const message = data.toString().trim();
+                log("[CAPTURE] Agent output: " + message);
+
+                // Parse messages from agent
+                try {
+                    const parsed = JSON.parse(message);
+                    if (parsed.type === 'cursor') {
+                        // Forward cursor data to admin via data channel or page
+                        if (page && !page.isClosed()) {
+                            page.evaluate((cursorData) => {
+                                window.postMessage({ type: 'cursor', data: cursorData }, '*');
+                            }, parsed);
+                        }
+                    }
+                } catch (e) {
+                    // Ignore non-JSON output (like normal console logs)
+                }
+            });
+
+            // Send join signal when needed
+            window._sendJoinSignal = () => {
+                if (desktopCaptureProcess && desktopCaptureProcess.stdin && desktopCaptureProcess.stdin.writable) {
+                    desktopCaptureProcess.stdin.write('JOIN\n');
+                    log("[CAPTURE] Sent JOIN signal to native agent.");
+                }
+            };
+
+        } catch (err) {
+            logError("[CAPTURE] Failed to launch native agent, falling back to browser", err);
+            launchBrowserFallback();
+        }
+    });
+}
    
    // Send join signal when needed
    window._sendJoinSignal = () => {
