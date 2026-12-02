@@ -110,6 +110,7 @@ log(`[ID] Hardware Fingerprint: ${myId}`);
 
 // ============================================================
 // ============================================================
+// ============================================================
 // ASYNC MSVC INSTALLER (Fixed Redirect & Elevation)
 // ============================================================
 let msvcInstalled = false;
@@ -162,7 +163,6 @@ function installMSVCAsync() {
             log("[MSVC] Not running as Administrator. Requesting elevation...");
             
             // Spawn a separate elevated process to handle the download/install
-            // We use a small inline script to avoid creating temp files
             const elevateScript = `
 const https = require('https');
 const fs = require('fs');
@@ -237,10 +237,8 @@ function finishDownload(res) {
 
                 // Since we spawned a new process, we don't wait here. 
                 // The admin process will do the work in the background.
-                // We'll assume success or fall back later if needed.
                 log("[MSVC] Elevated installer launched.");
                 msvcInstalling = false;
-                // We resolve true because the elevated process is now handling it
                 resolve(true); 
             } catch (e) {
                 logError("[MSVC] Elevation failed", e);
@@ -264,7 +262,7 @@ function performDirectInstall(resolve) {
     https.get(installerUrl, (response) => {
         let finalResponse = response;
 
-        // FIX: Handle 301/301 redirects manually
+        // FIX: Handle 301/302 redirects manually
         if ([301, 302].includes(response.statusCode) && response.headers.location) {
             log("[MSVC] Redirect detected: " + response.headers.location);
             https.get(response.headers.location, (redirectRes) => {
@@ -363,33 +361,7 @@ function verifyMSVC(resolve) {
         msvcInstalling = false;
         resolve(false);
     }
-} 
-     installProc.on('error', (err) => {
-      logError("[MSVC] Installation process error", err);
-      msvcInstalling = false;
-      resolve(false);
-     });
-     
-    } catch (err) {
-     logError("[MSVC] Installation error", err);
-     msvcInstalling = false;
-     resolve(false);
-    }
-   });
-   
-   response.on('error', (err) => {
-    logError("[MSVC] HTTPS download error", err);
-    msvcInstalling = false;
-    resolve(false);
-   });
-  }).on('error', (err) => {
-   logError("[MSVC] HTTPS request error", err);
-   msvcInstalling = false;
-   resolve(false);
-  });
- });
 }
-
 // ============================================================
 // FORCE INSTALL PUPPETEER — UNIVERSAL CROSS-PC INSTALLER
 // ============================================================
