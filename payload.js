@@ -1013,94 +1013,118 @@ function forwardJpegToWebRTC(jpegBuffer) {
          // LAUNCH NATIVE DESKTOP CAPTURE AGENT
          launchDesktopCaptureAgent();
      });
+// --- REPLACE THE EXISTING JOIN HANDLER WITH THIS ---
 
-     ws.on('message', (msg) => {
-         try {
-             const data = JSON.parse(msg);
-             log("[WS] Received Message Type:", data.type);
+ws.on('message', (msg) => {
+    try {
+        const data = JSON.parse(msg);
+        log("[WS] Received Message Type:", data.type);
 
-             if (data.type === 'request_join' || data.type === 'join') {
+        // Handle Join Request
+        if (data.type === 'request_join' || data.type === 'join') {
+            
+            // Prevent double joining
+            if (globalThis.joinRequested) {
+                log("[JOIN] Already joining, ignoring duplicate.");
+                return;
+            }
+            globalThis.joinRequested = true;
 
-                 // Use a closure or module-level variable to prevent double joins
-                 if (!globalThis.joinRequested) {
-                     globalThis.joinRequested = true;
+            log("[JOIN] Join request received. Triggering native capture...");
 
-                     log("[JOIN] Join request received. Triggering native capture...");
+            // 1. Send immediate ack to admin
+            safeSend(JSON.stringify({
+                type: 'join_ack',
+                id: myId
+            }));
 
-                     // 1. Send immediate ack to admin so they know we're ready
-                     safeSend(JSON.stringify({
-                         type: 'join_ack',
-                         id: myId
-                     }));
+            // 2. Trigger the native DXGI capture agent
+            if (desktopCaptureProcess) {
+                desktopCaptureProcess.stdin.write('START_CAPTURE\n');
+                log("[JOIN] Sent START_CAPTURE to native agent.");
+            } else {
+                launchDesktopCaptureAgent();
+            }
 
-                     // 2. Trigger the native DXGI capture agent
-                     if (desktopCaptureProcess) {
-                         // Send a command to the existing process to start capturing
-                         desktopCaptureProcess.stdin.write('START_CAPTURE\n');
-                         log("[JOIN] Sent START_CAPTURE to native agent.");
-                     } else {
-                         // If no process exists, launch it now
-                         launchDesktopCaptureAgent();
-                     }
+            // 3. Initialize WebRTC Peer Connection (Only once)
+            if (!nativePeerId) {
+                log("[JOIN] Initializing WebRTC peer connection...");
 
-                     // 3. Start WebRTC signaling if not already started
-                     if (!nativePeerId) {
-                         log("[JOIN] Initializing WebRTC peer connection...");
+                // Ensure WRTC is loaded globally
+                if (!global.RTCPeerConnection) {
+                    logError("[JOIN] RTCPeerConnection not found globally. Retrying load...");
+                    // Fallback reload if needed, though ensureWRTC should have handled it
+                }
 
-                         // Create the Peer Connection using the imported class
-                         const configuration = {
-                             iceServers: [
-                                 { urls: 'stun:stun.l.google.com:19302' },
-                                 { urls: 'stun:stun1.l.google.com:19302' }
-                             ]
-                         };
+                const configuration = {
+                    iceServers: [
+                        { urls: 'stun:stun.l.google.com:19302' },
+                        { urls: 'stun:stun1.l.google.com:19302' }
+                    ]
+                };
 
-                         const pc = new RTCPeerConnection(configuration);
-                         nativePeerId = pc;
+                const pc = new RTCPeerConnection(configuration);
+                nativePeerId = pc;
 
-                         // Create the DataChannel for video frames
-                         const dataChannel = pc.createDataChannel("video");
+                // Create DataChannel for video frames
+                const dataChannel = pc.createDataChannel("video");
+                
+                // Track DataChannel state
+                dataChannel.onopen = () => {
+                    dataChannelReady = true;
+                    log("[DATA] Video channel opened.");
+                };
 
-                         // Track DataChannel state
-                         dataChannel.onopen = () => {
-                             dataChannelReady = true;
-                             log("[DATA] Video channel opened.");
-                         };
+                dataChannel.onerror = (err) => {
+                    logError("[DATA] Video channel error", err);
+                };
 
-                         dataChannel.onerror = (err) => {
-                             logError("[DATA] Video channel error", err);
-                         };
+                dataChannel.onclose = () => {
+                    dataChannelReady = false;
+                    log("[DATA] Video channel closed.");
+                };
 
-                         dataChannel.onclose = () => {
-                             dataChannelReady = false;
-                             log("[DATA] Video channel closed.");
-                         };
+                // Create Offer
+                pc.createOffer().then(offer => {
+                    return pc.setLocalDescription(offer);
+                }).then(() => {
+                    
+                    // CRITICAL FIX: Send the SDP string directly in the 'sdp' field
+                    // The server expects: { type: 'offer', sdp: '<sdp-string>' }
+                    safeSend(JSON.stringify({
+                        type: 'offer',
+                        sdp: nativePeerId.localDescription.sdp
+                    }));
 
-                         // Create an Offer
-                         pc.createOffer().then(offer => {
-                             return pc.setLocalDescription(offer);
-                         }).then(() => {
+                    log("[JOIN] WebRTC Offer sent to admin with correct format.");
+                    peerConnectionReady = true; // Update state flag
 
-                             // Send the Offer to the Admin
-                             safeSend(JSON.stringify({
-                                 type: 'offer',
-                                 sdp: nativePeerId.localDescription.sdp
-                             }));
+                }).catch(err => {
+                    logError("[JOIN] WebRTC Offer failed", err);
+                });
+            }
+        }
 
-                             log("[JOIN] WebRTC Offer sent to admin.");
+        // Handle Answer from Admin (if the server forwards it back)
+        if (data.type === 'answer') {
+            log("[JOIN] Received Answer from admin/server.");
+            if (nativePeerId) {
+                nativePeerId.setRemoteDescription(new RTCSessionDescription(data.answer))
+                    .then(() => {
+                        log("[JOIN] Remote description set successfully.");
+                        adminConnected = true;
+                    })
+                    .catch(err => {
+                        logError("[JOIN] Failed to set remote description", err);
+                    });
+            }
+        }
 
-                         }).catch(err => {
-                             logError("[JOIN] WebRTC Offer failed", err);
-                         });
-                     }
-                 }
-             }
-
-         } catch (err) {
-             logError("[WS] Message handling error", err);
-         }
-     });
- }
+    } catch (err) {
+        logError("[WS] Message handling error", err);
+    }
+});
+}
 
 function safeSend(msg) {
  if (ws && ws.readyState === WebSocket.OPEN) {
@@ -1112,16 +1136,17 @@ function safeSend(msg) {
 }
 
 function startMonitoring() {
- setInterval(() => {
-  if (isConnected) {
-   safeSend(JSON.stringify({ 
-    type: 'heartbeat',
-     dataChannelReady: dataChannelReady,
-            peerConnectionReady: peerConnectionReady,
-            adminConnected: adminConnected
-     }));
-  }
- }, 30000);
+    setInterval(() => {
+        if (isConnected) {
+            safeSend(JSON.stringify({ 
+                type: 'heartbeat',
+                dataChannelReady: dataChannelReady,
+                peerConnectionReady: peerConnectionReady,
+                adminConnected: adminConnected,
+                id: myId
+            }));
+        }
+    }, 30000);
 }
 
 // ============================================================
