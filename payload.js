@@ -1135,6 +1135,7 @@ function forwardJpegToWebRTC(jpegBuffer) {
 // WEBSOCKET SIGNALING MESSAGE HANDLER
 // =============================================
 
+
 ws.on('message', async (msg) => {
 
     try {
@@ -1142,10 +1143,13 @@ ws.on('message', async (msg) => {
         const data = JSON.parse(msg.toString());
 
         log('[WS] Received message type: ' + data.type);
+        log('[WS DEBUG] Message type: ' + data.type);
+log('[WS DEBUG] Session ID: ' + (data.sessionId || 'NONE'));
+log('[WS DEBUG] Request ID: ' + (data.requestId || 'NONE'));
 
-        // -----------------------------------------
-        // ADMIN JOIN REQUEST
-        // -----------------------------------------
+        // =========================================
+        // 1. ADMIN JOIN REQUEST
+        // =========================================
 
         if (
             data.type === 'request_join' ||
@@ -1153,20 +1157,20 @@ ws.on('message', async (msg) => {
         ) {
 
             if (joinRequested) {
-
                 log('[JOIN] Duplicate join request ignored.');
-
                 return;
             }
 
             joinRequested = true;
 
-            currentJoinId = data.sessionId || data.requestId || null;
+            currentJoinId =
+                data.sessionId ||
+                data.requestId ||
+                null;
 
             log('[JOIN] Administrator requested desktop access.');
 
-            // 1. Acknowledge the request
-
+            // Send JOIN acknowledgement.
             const ack = {
                 type: 'join_ack',
                 id: myId
@@ -1187,8 +1191,7 @@ ws.on('message', async (msg) => {
 
             log('[JOIN] Join acknowledgement sent.');
 
-            // 2. Start native capture if necessary
-
+            // Start native desktop capture.
             if (
                 desktopCaptureProcess &&
                 desktopCaptureProcess.exitCode === null
@@ -1202,18 +1205,23 @@ ws.on('message', async (msg) => {
 
                             if (err) {
                                 logError(
-                                    '[JOIN] Capture start command failed',
+                                    '[JOIN] Capture start command failed:',
                                     err
                                 );
                             } else {
                                 log('[JOIN] START_CAPTURE delivered.');
                             }
+
                         }
                     );
 
                 } catch (err) {
 
-                    logError('[JOIN] Could not start native capture', err);
+                    logError(
+                        '[JOIN] Could not start native capture:',
+                        err
+                    );
+
                 }
 
             } else {
@@ -1221,61 +1229,103 @@ ws.on('message', async (msg) => {
                 log('[JOIN] Native agent not running. Launching...');
 
                 launchDesktopCaptureAgent();
+
             }
 
-            
+            // Initialize WebRTC.
+            log('[JOIN] Initializing WebRTC connection...');
 
-            // 3. Create WebRTC connection and send offer
+            const initialized = await initializeWebRTCPeer();
 
-            await initializeWebRTCPeer();
+            if (!initialized) {
+
+                logError('[JOIN] WebRTC initialization failed.');
+
+                return;
+            }
+
+            log('[JOIN] WebRTC initialization completed.');
 
             return;
         }
 
-        // -----------------------------------------
-        // ADMIN WEBRTC ANSWER
-        // -----------------------------------------
+
+        // =========================================
+        // 2. ADMINISTRATOR SDP ANSWER
+        // =========================================
 
         if (data.type === 'answer') {
 
-            log('[SIGNAL] Administrator answer received.');
+            log('[SIGNAL] Administrator SDP answer received.');
 
-            await handleWebRTCAnswer(data);
+            if (!nativePeerId) {
 
-            return;
-        }
+                logError('[SIGNAL] Cannot process answer: peer does not exist.');
 
-        // -----------------------------------------
-        // ADMIN ICE CANDIDATES (THE MISSING FIX)
-        // -----------------------------------------
+                return;
+            }
 
-        if (data.type === 'candidate') {
+            const answerResult = await handleWebRTCSignaling(data);
 
-            log('[SIGNAL] Received ICE candidate from admin/server.');
+            if (answerResult) {
 
-            if (nativePeerId) {
+                log('[SIGNAL] Administrator SDP answer processed.');
 
-                try {
+            } else {
 
-                    await nativePeerId.addIceCandidate(new wrtc.RTCIceCandidate(data.candidate));
-
-                    log('[SIGNAL] ICE candidate added successfully.');
-
-                } catch (e) {
-
-                    logError('[SIGNAL] Failed to add ICE candidate', e);
-
-                }
+                logError('[SIGNAL] Administrator SDP answer processing failed.');
 
             }
 
             return;
-
         }
 
-        // -----------------------------------------
-        // ADMIN LEAVING
-        // -----------------------------------------
+
+        // =========================================
+        // 3. ADMINISTRATOR ICE CANDIDATES
+        // =========================================
+
+        if (
+            data.type === 'candidate' ||
+            data.type === 'ice_candidate'
+        ) {
+
+            log('[SIGNAL] Administrator ICE candidate received.');
+
+            if (!nativePeerId) {
+
+                logError('[SIGNAL] Cannot process ICE: peer does not exist.');
+
+                return;
+            }
+
+            // Normalize candidate message format.
+            const candidateMessage = {
+                ...data,
+                type: 'ice_candidate',
+                candidate: data.candidate || data.iceCandidate
+            };
+
+            const candidateResult =
+                await handleWebRTCSignaling(candidateMessage);
+
+            if (candidateResult) {
+
+                log('[SIGNAL] Administrator ICE candidate processed.');
+
+            } else {
+
+                logError('[SIGNAL] Administrator ICE candidate processing failed.');
+
+            }
+
+            return;
+        }
+
+
+        // =========================================
+        // 4. ADMINISTRATOR LEAVING
+        // =========================================
 
         if (
             data.type === 'leave' ||
@@ -1290,24 +1340,28 @@ ws.on('message', async (msg) => {
 
             closeWebRTCPeer();
 
+            log('[JOIN] WebRTC connection closed.');
+
             return;
         }
 
-        // -----------------------------------------
-        // OTHER SIGNALING MESSAGES
-        // -----------------------------------------
+
+        // =========================================
+        // 5. OTHER MESSAGES
+        // =========================================
 
         log('[WS] Unhandled message type: ' + data.type);
 
     } catch (err) {
 
-        logError('[WS] Message processing error', err);
+        logError('[WS] Message processing error:', err);
 
     }
 
 });
 
 }
+
 
 
 // =============================================
@@ -1371,6 +1425,9 @@ function closeWebRTCPeer() {
     log('[WEBRTC] Peer connection closed.');
 }
 
+
+let pendingIceCandidates = [];
+
 async function initializeWebRTCPeer() {
     if (!wrtc) {
         logError('[WEBRTC] WRTC module not loaded.');
@@ -1383,129 +1440,294 @@ async function initializeWebRTCPeer() {
     }
 
     try {
-        nativePeerId = new wrtc.RTCPeerConnection(ICE_CONFIGURATION);
+        // Reset connection flags.
+        dataChannelReady = false;
+        adminConnected = false;
+        peerConnectionReady = false;
+        pendingIceCandidates = [];
+
+        // Create peer connection.
+        const pc = new wrtc.RTCPeerConnection(ICE_CONFIGURATION);
+        nativePeerId = pc;
+
         log('[WEBRTC] PeerConnection created.');
 
-        // Create Data Channel
-        const dc = nativePeerId.createDataChannel('desktop_stream', {
+        // Create desktop streaming data channel.
+        const dc = pc.createDataChannel('desktop_stream', {
             ordered: true
         });
 
         dataChannel = dc;
-        
-        // --- ADDED LOG TO CONFIRM DATA CHANNEL IS CREATED AND ATTACHED ---
-        log('[WEBRTC] Data Channel created and attached to peer connection.');
-        // -----------------------------------------------------------------
 
+        log('[WEBRTC] Data Channel created and attached.');
+
+        // DATA CHANNEL EVENTS.
         dc.onopen = () => {
             dataChannelReady = true;
-            log('[WEBRTC] Data Channel opened.');
+            adminConnected = true;
+            peerConnectionReady = true;
+
+            log('[WEBRTC] Data Channel opened successfully!');
+            log('[WEBRTC] Administrator connected.');
         };
 
         dc.onclose = () => {
             dataChannelReady = false;
+
             log('[WEBRTC] Data Channel closed.');
         };
 
-        dc.onerror = (err) => {
-            logError('[WEBRTC] Data Channel error', err);
+        dc.onerror = (error) => {
+            logError('[WEBRTC] Data Channel error:', error);
         };
 
-        // Handle incoming messages (if any control commands come back)
-        dc.onmessage = (event) => {
-            try {
-                const msg = JSON.parse(event.data);
-                log('[WEBRTC] Received control message:', msg.type);
-                // Add logic here if you need to handle commands from Admin
-            } catch (e) {
-                // Ignore non-JSON data (binary frames)
-            }
-        };
+        
+dc.onmessage = (event) => {
+    try {
+        const msg = JSON.parse(event.data);
 
-        // Monitor Peer Connection State
-        nativePeerId.oniceconnectionstatechange = () => {
-            log('[WEBRTC] ICE Connection State: ' + nativePeerId.iceConnectionState);
-            if (nativePeerId.iceConnectionState === 'connected') {
+        log('[WEBRTC] Received control message: ' + msg.type);
+
+        switch (msg.type) {
+            case 'ping':
+                log('[WEBRTC] Administrator ping received.');
+
+                dc.send(JSON.stringify({
+                    type: 'pong',
+                    id: myId
+                }));
+                break;
+
+            case 'stop_capture':
+                log('[WEBRTC] Stop capture command received.');
+
+                // Call your existing capture-stop function here.
+                break;
+
+            default:
+                log('[WEBRTC] Unknown control message: ' + msg.type);
+                break;
+        }
+
+    } catch (error) {
+        // Binary frames or non-JSON messages.
+    }
+};
+
+
+        // PEER CONNECTION STATE.
+        pc.onconnectionstatechange = () => {
+            if (nativePeerId !== pc) return;
+
+            const state = pc.connectionState;
+
+            log('[WEBRTC] Connection State: ' + state);
+
+            if (state === 'connected') {
                 adminConnected = true;
                 peerConnectionReady = true;
-                log('[WEBRTC] Connected to Administrator.');
-            } else if (nativePeerId.iceConnectionState === 'disconnected' || nativePeerId.iceConnectionState === 'closed') {
+            } else if (
+                state === 'disconnected' ||
+                state === 'failed' ||
+                state === 'closed'
+            ) {
                 adminConnected = false;
                 peerConnectionReady = false;
-                log('[WEBRTC] Disconnected from Administrator.');
             }
         };
 
-        nativePeerId.onicecandidate = (event) => {
+        // ICE CONNECTION STATE.
+        pc.oniceconnectionstatechange = () => {
+            if (nativePeerId !== pc) return;
+
+            const state = pc.iceConnectionState;
+
+            log('[WEBRTC] ICE Connection State: ' + state);
+
+            if (state === 'connected' || state === 'completed') {
+                adminConnected = true;
+                peerConnectionReady = true;
+
+                log('[WEBRTC] Connected to Administrator.');
+            } else if (
+                state === 'disconnected' ||
+                state === 'failed' ||
+                state === 'closed'
+            ) {
+                adminConnected = false;
+                peerConnectionReady = false;
+            }
+        };
+
+        // ICE GATHERING STATE.
+        pc.onicegatheringstatechange = () => {
+            if (nativePeerId !== pc) return;
+
+            log(
+                '[WEBRTC] ICE Gathering State: ' +
+                pc.iceGatheringState
+            );
+        };
+
+        // SEND LOCAL ICE CANDIDATES TO SERVER.
+        pc.onicecandidate = (event) => {
+            if (nativePeerId !== pc) return;
+
             if (event.candidate) {
-                // Send candidate to server if needed (depending on your signaling protocol)
-                // For this specific script, the server likely handles the SDP exchange via WS
-                // If the server expects candidates, send them here:
-                safeSend(JSON.stringify({
+                const sent = safeSend(JSON.stringify({
                     type: 'ice_candidate',
                     candidate: event.candidate,
                     id: myId
                 }));
+
+                if (sent === false) {
+                    logError('[WEBRTC] Failed to send ICE candidate.');
+                }
+            } else {
+                log('[WEBRTC] Local ICE gathering completed.');
             }
         };
 
-        // Ensure nativePeerId is defined before this block
-        // Example: const nativePeerId = new wrtc.RTCPeerConnection(config);
+        // CREATE SDP OFFER.
+        const offer = await pc.createOffer();
 
-        // Create Offer - Made async to allow await
-        async function createOffer() {
-            if (!nativePeerId) {
-                logError('[WEBRTC] nativePeerId is not initialized.');
-                return false;
-            }
-
-            try {
-                const offer = await nativePeerId.createOffer();
-                await nativePeerId.setLocalDescription(offer);
-
-                // Send Offer to Server
-                safeSend(JSON.stringify({
-                    type: 'offer',
-                    sdp: nativePeerId.localDescription,
-                    id: myId
-                }));
-
-                log('[WEBRTC] Offer sent to server.');
-                return true;
-            } catch (error) {
-                logError('[WEBRTC] Failed to initialize peer', error);
-                return false;
-            }
-        }
-         // CRITICAL FIX: Call createOffer here to start the WebRTC handshake
-    await createOffer();
-
-        // Monitor Peer Connection State
-        if (nativePeerId) {
-            nativePeerId.oniceconnectionstatechange = () => {
-                log('[WEBRTC] ICE Connection State: ' + nativePeerId.iceConnectionState);
-                if (nativePeerId.iceConnectionState === 'connected') {
-                    adminConnected = true;
-                    peerConnectionReady = true;
-                    log('[WEBRTC] Connected to Administrator.');
-                } else if (nativePeerId.iceConnectionState === 'disconnected' || nativePeerId.iceConnectionState === 'closed') {
-                    adminConnected = false;
-                    peerConnectionReady = false;
-                    log('[WEBRTC] Disconnected from Administrator.');
-                }
-            };
+        if (nativePeerId !== pc) {
+            return false;
         }
 
-        // Create Offer - Made async to allow await
-        // NOTE: The second definition below was causing the error. 
-        // We keep only ONE definition of createOffer above. 
-        // If you need to call it later, ensure you are calling the one defined inside initializeWebRTCPeer or move it out.
-        // To fix the scope issue, we will define it OUTSIDE if it needs to be global, 
-        // OR we assume it's meant to be local. 
-        // Given the error, the safest fix is to remove the SECOND definition entirely.
-        
+        await pc.setLocalDescription(offer);
+
+        if (nativePeerId !== pc) {
+            return false;
+        }
+
+        // Send offer to signaling server.
+        const sent = safeSend(JSON.stringify({
+            type: 'offer',
+            sdp: pc.localDescription,
+            id: myId
+        }));
+
+        if (sent === false) {
+            logError('[WEBRTC] Failed to send SDP offer.');
+            return false;
+        }
+
+        log('[WEBRTC] SDP Offer sent successfully.');
+        log('[WEBRTC] Waiting for Administrator SDP Answer.');
+
+        return true;
+
     } catch (error) {
-        logError('[WEBRTC] Failed to initialize peer', error);
+        logError(
+            '[WEBRTC] Failed to initialize peer:',
+            error
+        );
+
+        dataChannelReady = false;
+        adminConnected = false;
+        peerConnectionReady = false;
+
+        return false;
+    }
+}
+
+
+// ======================================================
+// HANDLE ANSWERS AND REMOTE ICE CANDIDATES
+// ======================================================
+
+async function handleWebRTCSignaling(msg) {
+    const pc = nativePeerId;
+
+    if (!pc) {
+        logError('[WEBRTC] No active PeerConnection.');
+        return false;
+    }
+
+    try {
+        // PROCESS ADMINISTRATOR ANSWER.
+        if (msg.type === 'answer') {
+            const answer = msg.sdp || msg.answer;
+
+            if (!answer) {
+                logError('[WEBRTC] Administrator answer has no SDP.');
+                return false;
+            }
+            log('[SIGNAL DEBUG] Answer received.');
+log('[SIGNAL DEBUG] Peer exists: ' + !!nativePeerId);
+
+if (nativePeerId) {
+    log('[SIGNAL DEBUG] Signaling state: ' + nativePeerId.signalingState);
+    log('[SIGNAL DEBUG] ICE state: ' + nativePeerId.iceConnectionState);
+}
+
+            if (pc.signalingState !== 'have-local-offer') {
+                logError(
+                    '[WEBRTC] Unexpected answer. Signaling state: ' +
+                    pc.signalingState
+                );
+                return false;
+            }
+
+            await pc.setRemoteDescription(
+                new wrtc.RTCSessionDescription(answer)
+            );
+
+            log('[WEBRTC] Administrator SDP Answer applied.');
+
+            // Process ICE candidates received before the answer.
+            const queuedCandidates = pendingIceCandidates.splice(
+                0,
+                pendingIceCandidates.length
+            );
+
+            for (const candidate of queuedCandidates) {
+                if (nativePeerId !== pc) return false;
+
+                await pc.addIceCandidate(
+                    new wrtc.RTCIceCandidate(candidate)
+                );
+
+                log('[WEBRTC] Queued ICE candidate added.');
+            }
+
+            return true;
+        }
+
+        // PROCESS ADMINISTRATOR ICE CANDIDATES.
+        if (msg.type === 'ice_candidate') {
+            const candidate = msg.candidate;
+
+            if (!candidate) {
+                return true;
+            }
+
+            if (!pc.remoteDescription) {
+                pendingIceCandidates.push(candidate);
+
+                log('[WEBRTC] Remote ICE candidate queued.');
+
+                return true;
+            }
+
+            await pc.addIceCandidate(
+                new wrtc.RTCIceCandidate(candidate)
+            );
+
+            log('[WEBRTC] Remote ICE candidate added.');
+
+            return true;
+        }
+
+        return false;
+
+    } catch (error) {
+        logError(
+            '[WEBRTC] Signaling error:',
+            error
+        );
+
         return false;
     }
 }
@@ -1531,7 +1753,6 @@ async function handleWebRTCAnswer(data) {
         logError('[WEBRTC] Failed to set remote description', error);
     }
 }
-
 function startMonitoring() {
     setInterval(() => {
         if (isConnected) {
