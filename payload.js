@@ -1470,20 +1470,20 @@ async function initializeWebRTCPeer() {
             log('[WEBRTC] Data Channel opened successfully!');
             log('[WEBRTC] Administrator connected.');
         };
-
-     dc.onclose = () => {
-    log('[WEBRTC DEBUG] Data channel closed event fired.');
-
-    log('[WEBRTC DEBUG] Peer state:', nativePeerId?.connectionState);
-    log('[WEBRTC DEBUG] ICE state:', nativePeerId?.iceConnectionState);
+dc.onclose = () => {
+    log('[WEBRTC DEBUG] DATA CHANNEL CLOSED');
+    log('[WEBRTC DEBUG] Channel readyState:', dc.readyState);
+    log('[WEBRTC DEBUG] Peer connection state:', pc.connectionState);
+    log('[WEBRTC DEBUG] ICE state:', pc.iceConnectionState);
+    log('[WEBRTC DEBUG] Signaling state:', pc.signalingState);
     log('[WEBRTC DEBUG] Join requested:', joinRequested);
+    log('[WEBRTC DEBUG] Native peer still active:', nativePeerId === pc);
 
     dataChannelReady = false;
     peerConnectionReady = false;
 
     log('[WEBRTC] Data Channel closed.');
 };
-
         dc.onerror = (error) => {
             logError('[WEBRTC] Data Channel error:', error);
         };
