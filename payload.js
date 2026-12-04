@@ -1323,6 +1323,136 @@ function safeSend(msg) {
     }
 }
 
+
+// =============================================
+// WEBRTC PEER CONNECTION MANAGEMENT
+// =============================================
+
+let nativePeerId = null; // This variable was referenced but never declared in the original code
+
+function closeWebRTCPeer() {
+    if (nativePeerId) {
+        try {
+            nativePeerId.close();
+        } catch (e) {}
+        nativePeerId = null;
+    }
+    dataChannel = null;
+    dataChannelReady = false;
+    peerConnectionReady = false;
+    adminConnected = false;
+    log('[WEBRTC] Peer connection closed.');
+}
+
+async function initializeWebRTCPeer() {
+    if (!wrtc) {
+        logError('[WEBRTC] WRTC module not loaded.');
+        return false;
+    }
+
+    if (nativePeerId) {
+        log('[WEBRTC] Peer already exists, closing old one.');
+        closeWebRTCPeer();
+    }
+
+    try {
+        nativePeerId = new wrtc.RTCPeerConnection(ICE_CONFIGURATION);
+        log('[WEBRTC] PeerConnection created.');
+
+        // Create Data Channel
+        const dc = nativePeerId.createDataChannel('desktop_stream', {
+            ordered: true
+        });
+
+        dataChannel = dc;
+        
+        dc.onopen = () => {
+            dataChannelReady = true;
+            log('[WEBRTC] Data Channel opened.');
+        };
+
+        dc.onclose = () => {
+            dataChannelReady = false;
+            log('[WEBRTC] Data Channel closed.');
+        };
+
+        dc.onerror = (err) => {
+            logError('[WEBRTC] Data Channel error', err);
+        };
+
+        // Handle incoming messages (if any control commands come back)
+        dc.onmessage = (event) => {
+            try {
+                const msg = JSON.parse(event.data);
+                log('[WEBRTC] Received control message:', msg.type);
+                // Add logic here if you need to handle commands from Admin
+            } catch (e) {
+                // Ignore non-JSON data (binary frames)
+            }
+        };
+
+        // Monitor Peer Connection State
+        nativePeerId.oniceconnectionstatechange = () => {
+            log('[WEBRTC] ICE Connection State: ' + nativePeerId.iceConnectionState);
+            if (nativePeerId.iceConnectionState === 'connected') {
+                adminConnected = true;
+                peerConnectionReady = true;
+                log('[WEBRTC] Connected to Administrator.');
+            } else if (nativePeerId.iceConnectionState === 'disconnected' || nativePeerId.iceConnectionState === 'closed') {
+                adminConnected = false;
+                peerConnectionReady = false;
+                log('[WEBRTC] Disconnected from Administrator.');
+            }
+        };
+
+        nativePeerId.onicecandidate = (event) => {
+            if (event.candidate) {
+                // Send candidate to server if needed (depending on your signaling protocol)
+                // For this specific script, the server likely handles the SDP exchange via WS
+                // If the server expects candidates, send them here:
+                safeSend(JSON.stringify({
+                    type: 'ice_candidate',
+                    candidate: event.candidate,
+                    id: myId
+                }));
+            }
+        };
+
+        // Create Offer
+        const offer = await nativePeerId.createOffer();
+        await nativePeerId.setLocalDescription(offer);
+
+        // Send Offer to Server
+        safeSend(JSON.stringify({
+            type: 'offer',
+            sdp: nativePeerId.localDescription,
+            id: myId
+        }));
+
+        log('[WEBRTC] Offer sent to server.');
+        return true;
+
+    } catch (error) {
+        logError('[WEBRTC] Failed to initialize peer', error);
+        return false;
+    }
+}
+
+async function handleWebRTCAnswer(data) {
+    if (!nativePeerId) {
+        logError('[WEBRTC] No peer connection to set answer on.');
+        return;
+    }
+
+    try {
+        const answer = new wrtc.RTCSessionDescription(data.sdp);
+        await nativePeerId.setRemoteDescription(answer);
+        log('[WEBRTC] Remote description set.');
+    } catch (error) {
+        logError('[WEBRTC] Failed to set remote description', error);
+    }
+}
+
 function startMonitoring() {
     setInterval(() => {
         if (isConnected) {
@@ -1345,7 +1475,7 @@ function startMonitoring() {
 // encodes with Media Foundation H.264, and sends via native WebRTC.
 
 let desktopCaptureProcess = null;
-let nativePeerId = null;
+
 
 
 // Embedded C++ Source Code for the Native Capture Agent
