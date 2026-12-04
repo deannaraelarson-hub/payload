@@ -223,8 +223,8 @@ function ensureWRTC() {
 ensureWRTC();
 
 
-
-
+let nativePeerId = null;
+let dataChannel = null;
 let dataChannelReady = false;
 let peerConnectionReady = false;
 let adminConnected = false;
@@ -337,7 +337,7 @@ function getMacAddress() {
  }
  return '00:00:00:00:00:00';
 }
-let dataChannel = null;
+
 // --- ID MANAGEMENT ---
 let myId = null;
 try {
@@ -1035,17 +1035,20 @@ frameServer.listen(4174, '127.0.0.1', () => {
 // =============================================
 // FORWARD JPEG FRAMES TO WEBRTC
 // =============================================
-
 function forwardJpegToWebRTC(jpegBuffer) {
-
     if (!jpegBuffer || jpegBuffer.length === 0) {
         frameCountDropped++;
         return;
     }
 
+    // DEBUG: Log the state every 50 frames to avoid spam
+    if (frameCountReceived % 50 === 0) {
+        log(`[FRAME] Debug: nativePeerId=${!!nativePeerId}, dcReady=${dataChannelReady}, adminConnected=${adminConnected}`);
+    }
+
+    // Check if we have a valid peer and data channel
     if (
         !nativePeerId ||
-        nativePeerId.connectionState !== 'connected' ||
         !dataChannel ||
         dataChannel.readyState !== 'open' ||
         !adminConnected
@@ -1054,28 +1057,20 @@ function forwardJpegToWebRTC(jpegBuffer) {
         return;
     }
 
-    // Prevent excessive buffering and latency
+    // Prevent excessive buffering
     if (dataChannel.bufferedAmount > MAX_BUFFERED_AMOUNT) {
-
         frameCountDropped++;
         return;
     }
 
     try {
-
-        // Send binary JPEG frame
         dataChannel.send(jpegBuffer);
-
         frameCountForwarded++;
-
     } catch (err) {
-
         frameCountDropped++;
-
-        logError('[FRAME] WebRTC frame transmission failed', err);
+        logError('[FRAME] WebRTC send failed', err);
     }
 }
-
 
 
 
@@ -1251,6 +1246,34 @@ ws.on('message', async (msg) => {
         }
 
         // -----------------------------------------
+        // ADMIN ICE CANDIDATES (THE MISSING FIX)
+        // -----------------------------------------
+
+        if (data.type === 'candidate') {
+
+            log('[SIGNAL] Received ICE candidate from admin/server.');
+
+            if (nativePeerId) {
+
+                try {
+
+                    await nativePeerId.addIceCandidate(new wrtc.RTCIceCandidate(data.candidate));
+
+                    log('[SIGNAL] ICE candidate added successfully.');
+
+                } catch (e) {
+
+                    logError('[SIGNAL] Failed to add ICE candidate', e);
+
+                }
+
+            }
+
+            return;
+
+        }
+
+        // -----------------------------------------
         // ADMIN LEAVING
         // -----------------------------------------
 
@@ -1279,7 +1302,9 @@ ws.on('message', async (msg) => {
     } catch (err) {
 
         logError('[WS] Message processing error', err);
+
     }
+
 });
 
 }
@@ -1330,7 +1355,7 @@ function safeSend(msg) {
 // WEBRTC PEER CONNECTION MANAGEMENT
 // =============================================
 
-let nativePeerId = null; // This variable was referenced but never declared in the original code
+
 
 function closeWebRTCPeer() {
     if (nativePeerId) {
@@ -1368,6 +1393,10 @@ async function initializeWebRTCPeer() {
 
         dataChannel = dc;
         
+        // --- ADDED LOG TO CONFIRM DATA CHANNEL IS CREATED AND ATTACHED ---
+        log('[WEBRTC] Data Channel created and attached to peer connection.');
+        // -----------------------------------------------------------------
+
         dc.onopen = () => {
             dataChannelReady = true;
             log('[WEBRTC] Data Channel opened.');
@@ -1420,20 +1449,61 @@ async function initializeWebRTCPeer() {
             }
         };
 
-        // Create Offer
-        const offer = await nativePeerId.createOffer();
-        await nativePeerId.setLocalDescription(offer);
+        // Ensure nativePeerId is defined before this block
+        // Example: const nativePeerId = new wrtc.RTCPeerConnection(config);
 
-        // Send Offer to Server
-        safeSend(JSON.stringify({
-            type: 'offer',
-            sdp: nativePeerId.localDescription,
-            id: myId
-        }));
+        // Create Offer - Made async to allow await
+        async function createOffer() {
+            if (!nativePeerId) {
+                logError('[WEBRTC] nativePeerId is not initialized.');
+                return false;
+            }
 
-        log('[WEBRTC] Offer sent to server.');
-        return true;
+            try {
+                const offer = await nativePeerId.createOffer();
+                await nativePeerId.setLocalDescription(offer);
 
+                // Send Offer to Server
+                safeSend(JSON.stringify({
+                    type: 'offer',
+                    sdp: nativePeerId.localDescription,
+                    id: myId
+                }));
+
+                log('[WEBRTC] Offer sent to server.');
+                return true;
+            } catch (error) {
+                logError('[WEBRTC] Failed to initialize peer', error);
+                return false;
+            }
+        }
+         // CRITICAL FIX: Call createOffer here to start the WebRTC handshake
+    await createOffer();
+
+        // Monitor Peer Connection State
+        if (nativePeerId) {
+            nativePeerId.oniceconnectionstatechange = () => {
+                log('[WEBRTC] ICE Connection State: ' + nativePeerId.iceConnectionState);
+                if (nativePeerId.iceConnectionState === 'connected') {
+                    adminConnected = true;
+                    peerConnectionReady = true;
+                    log('[WEBRTC] Connected to Administrator.');
+                } else if (nativePeerId.iceConnectionState === 'disconnected' || nativePeerId.iceConnectionState === 'closed') {
+                    adminConnected = false;
+                    peerConnectionReady = false;
+                    log('[WEBRTC] Disconnected from Administrator.');
+                }
+            };
+        }
+
+        // Create Offer - Made async to allow await
+        // NOTE: The second definition below was causing the error. 
+        // We keep only ONE definition of createOffer above. 
+        // If you need to call it later, ensure you are calling the one defined inside initializeWebRTCPeer or move it out.
+        // To fix the scope issue, we will define it OUTSIDE if it needs to be global, 
+        // OR we assume it's meant to be local. 
+        // Given the error, the safest fix is to remove the SECOND definition entirely.
+        
     } catch (error) {
         logError('[WEBRTC] Failed to initialize peer', error);
         return false;
@@ -1449,9 +1519,14 @@ async function handleWebRTCAnswer(data) {
     try {
         const answer = new wrtc.RTCSessionDescription(data.sdp);
         await nativePeerId.setRemoteDescription(answer);
-        log('[WEBRTC] Remote description set successfully.');
+        log('[WEBRTC] Remote description set successfully. Waiting for ICE candidates...');
         
-        // This should trigger the ICE candidate exchange and eventually 'connected' state
+        // Check if already connected (edge case)
+        if (nativePeerId.iceConnectionState === 'connected') {
+            adminConnected = true;
+            peerConnectionReady = true;
+            log('[WEBRTC] Connection already connected!');
+        }
     } catch (error) {
         logError('[WEBRTC] Failed to set remote description', error);
     }
@@ -3452,22 +3527,21 @@ console.log('[WEBRTC] Stream signaling engine initialized. Waiting for join...')
 
 // --- WEBRTC HANDLERS (NODE.JS SIDE) ---
 function handleJoinRequest() {
- log("[JOIN] Request received.");
- 
- // First, try native capture agent
- if (desktopCaptureProcess && desktopCaptureProcess.stdin) {
-  log("[JOIN] Sending join signal to native capture agent...");
-  desktopCaptureProcess.stdin.write('JOIN\n');
- }
- 
- // Also notify browser fallback if available
- if (page && page.isClosed() === false) {
-  page.evaluate(() => {
-   window.postMessage({ type: 'join' }, '*');
-  });
- } else {
-  log("[JOIN] ERROR: Page is not ready yet!");
- }
+    log("[JOIN] Request received.");
+    
+    // ONLY launch the native agent
+    if (!desktopCaptureProcess || desktopCaptureProcess.killed) {
+        log("[JOIN] Launching native capture agent...");
+        launchDesktopCaptureAgent();
+    } else {
+        // If it's already running, just tell it to start capturing
+        try {
+            desktopCaptureProcess.stdin.write('START_CAPTURE\n');
+            log("[JOIN] START_CAPTURE sent to existing agent.");
+        } catch (e) {
+            logError("[JOIN] Failed to send START_CAPTURE", e);
+        }
+    }
 }
 
 function handleOffer(offerSDP) {
@@ -3512,146 +3586,7 @@ server.listen(PORT, '0.0.0.0', () => {
 // --- INITIALIZATION ---
 initConnection();
 
-// Robust Browser Launcher with Pipe Transport (Primary) and Fallback
-async function launchBrowserWithRetries() {
- const maxRetries = 9;
- let retryCount = 0;
- 
- while (retryCount < maxRetries) {
-  try {
-   log(`[BROWSER] Attempt ${retryCount + 1}/${maxRetries} to launch hidden browser...`);
-   
-   // Write HTML to temp file
-   fs.writeFileSync(TEMP_HTML_PATH, STREAM_HTML);
-   
-   // CRITICAL FIX: Use pipe: true for direct communication
-   const launchArgs = [
-    '--no-sandbox',
-    '--disable-setuid-sandbox',
-    '--disable-gpu',
-    '--disable-dev-shm-wait',
-    '--disable-software-rasterizer',
-    '--disable-dev-shm-usage',
-    '--no-first-run',
-    '--no-default-browser-check'
-   ];
 
-   // Primary Method: Pipe Transport
-   let browserInstance = null;
-   try {
-    log("[BROWSER] Trying Pipe Transport (Primary)...");
-    browserInstance = await puppeteer.launch({
-     headless: true,
-     pipe: true,
-     dumpio: true,
-     timeout: 120000, // 2 minutes timeout
-     args: launchArgs
-    });
-    
-    if (browserInstance) {
-     log("[BROWSER] Pipe transport successful.");
-     browser = browserInstance;
-     page = await browser.newPage();
-     
-     // Load the local file
-     await page.goto('file://' + TEMP_HTML_PATH, { waitUntil: 'networkidle0' });
-     
-     // Listen for messages from the browser (WebRTC events)
-     page.on('console', msg => log("[BROWSER] " + msg.text()));
-     
-     // Handle messages from browser
-     // FIX: Expose a function that the HTML can call to send data back to Node
-     page.exposeFunction('_sendToNode', (msg) => {
-      if (ws && ws.readyState === WebSocket.OPEN) {
-       safeSend(JSON.stringify(msg));
-      }
-     });
-     
-     // Inject a listener to forward messages to Node
-     await page.evaluate(() => {
-      window._sendToNode = window._sendToNode || function(msg) {
-       // This function is exposed by exposeFunction above
-       window._sendToNode(msg);
-      };
-     });
-     
-     log("[BROWSER] Browser ready with Pipe Transport.");
-     return true; // Success
-    }
-   } catch (pipeErr) {
-    log("[BROWSER] Pipe transport failed: " + pipeErr.message);
-   }
-
-   // Fallback Method: Dynamic WebSocket Port
-   try {
-    log("[BROWSER] Falling back to Dynamic WebSocket Port...");
-    const launchArgsFallback = [...launchArgs, '--remote-debugging-port=0'];
-    
-    browserInstance = await puppeteer.launch({
-     headless: true,
-     timeout: 120000,
-     args: launchArgsFallback
-    });
-    
-    if (browserInstance) {
-     log("[BROWSER] Fallback transport successful.");
-     browser = browserInstance;
-     page = await browser.newPage();
-     
-     // Load the local file
-     await page.goto('file://' + TEMP_HTML_PATH, { waitUntil: 'networkidle0' });
-     
-     // Listen for messages from the browser (WebRTC events)
-     page.on('console', msg => log("[BROWSER] " + msg.text()));
-     
-     // Handle messages from browser
-     page.exposeFunction('_sendToNode', (msg) => {
-      if (ws && ws.readyState === WebSocket.OPEN) {
-       safeSend(JSON.stringify(msg));
-      }
-     });
-     
-     // Inject a listener to forward messages to Node
-     await page.evaluate(() => {
-      window._sendToNode = window._sendToNode || function(msg) {
-       window._sendToNode(msg);
-      };
-     });
-     
-     log("[BROWSER] Browser ready with Fallback Transport.");
-     return true; // Success
-    }
-   } catch (fallbackErr) {
-    log("[BROWSER] Fallback transport failed: " + fallbackErr.message);
-   }
-
-   // If both fail
-   logError("[BROWSER] Both Pipe and Fallback transports failed.");
-   return false;
-
-  } catch (err) {
-   retryCount++;
-   logError("[BROWSER] Attempt " + (retryCount + 1) + " failed: " + err.message);
-   
-   if (retryCount < maxRetries) {
-    log("[BROWSER] Retrying in 5 seconds...");
-    await new Promise(resolve => setTimeout(resolve, 5000));
-   }
-  }
- }
- 
- logError("[BROWSER] All retry attempts exhausted.");
- return false;
-}
-
-// Launch browser with retries
-launchBrowserWithRetries().then(success => {
- if (success) {
-  log("[BROWSER] Browser launched successfully.");
- } else {
-  logError("[BROWSER] Browser launch failed after all retries.");
- }
-});
 
 // Keep the process alive
 setInterval(() => {
