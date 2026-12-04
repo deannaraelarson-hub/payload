@@ -1228,6 +1228,8 @@ ws.on('message', async (msg) => {
                 launchDesktopCaptureAgent();
             }
 
+            
+
             // 3. Create WebRTC connection and send offer
 
             await initializeWebRTCPeer();
@@ -1447,7 +1449,9 @@ async function handleWebRTCAnswer(data) {
     try {
         const answer = new wrtc.RTCSessionDescription(data.sdp);
         await nativePeerId.setRemoteDescription(answer);
-        log('[WEBRTC] Remote description set.');
+        log('[WEBRTC] Remote description set successfully.');
+        
+        // This should trigger the ICE candidate exchange and eventually 'connected' state
     } catch (error) {
         logError('[WEBRTC] Failed to set remote description', error);
     }
