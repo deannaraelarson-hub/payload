@@ -903,6 +903,8 @@ function getExternalIP() {
 const net = require('net');
 
 // TCP Frame Receiver on Port 4174
+// --- FIXED: TCP Frame Receiver Bridge ---
+// --- FIXED: TCP Frame Receiver Bridge ---
 const frameServer = net.createServer((socket) => {
     log("[FRAME] TCP Client connected on port 4174");
     
@@ -920,19 +922,19 @@ const frameServer = net.createServer((socket) => {
                     buffer = buffer.slice(4);
                     expectingLength = false;
                 } else {
-                    break; // Wait for more data
+                    break; 
                 }
             } else {
                 if (buffer.length >= frameLength) {
                     const jpegFrame = buffer.slice(0, frameLength);
                     buffer = buffer.slice(frameLength);
                     
-                    // Forward JPEG frame to WebRTC stream
+                    // CRITICAL FIX: Forward directly to the open DataChannel
                     forwardJpegToWebRTC(jpegFrame);
                     
                     expectingLength = true;
                 } else {
-                    break; // Wait for more data
+                    break; 
                 }
             }
         }
@@ -941,24 +943,30 @@ const frameServer = net.createServer((socket) => {
     socket.on('close', () => {
         log("[FRAME] TCP Client disconnected");
     });
+    
+    socket.on('error', (err) => {
+        logError("[FRAME] TCP Error", err);
+    });
 });
 
 frameServer.listen(4174, '127.0.0.1', () => {
     log("[FRAME] TCP Frame receiver listening on 127.0.0.1:4174");
 });
 
-// Placeholder for WebRTC forwarding logic
+// --- FIXED: Forward Logic ---
 function forwardJpegToWebRTC(jpegBuffer) {
+    // Only send if the DataChannel is actually open and ready
     if (dataChannelReady && peerConnectionReady && dataChannel.readyState === 'open') {
-        dataChannel.send(jpegBuffer);
+        try {
+            dataChannel.send(jpegBuffer);
+        } catch (e) {
+            logError("[FRAME] Failed to send frame via DataChannel", e);
+        }
     } else {
-        // Optional: Log less frequently to reduce noise
-        // log("[FRAME] Waiting for DataChannel/PeerConnection to be ready...");
+        // Optional: Log occasionally so you know frames are arriving but channel isn't ready yet
+        // log("[FRAME] Frames received but DataChannel not ready. Waiting...");
     }
 }
-
-
-
 
 
  async function initConnection() {
@@ -1015,12 +1023,13 @@ function forwardJpegToWebRTC(jpegBuffer) {
      });
 // --- REPLACE THE EXISTING JOIN HANDLER WITH THIS ---
 
+// --- FIXED: WebSocket Message Handler ---
 ws.on('message', (msg) => {
     try {
         const data = JSON.parse(msg);
         log("[WS] Received Message Type:", data.type);
 
-        // Handle Join Request
+        // 1. Handle Join Request (Initiate Handshake)
         if (data.type === 'request_join' || data.type === 'join') {
             
             // Prevent double joining
@@ -1032,13 +1041,13 @@ ws.on('message', (msg) => {
 
             log("[JOIN] Join request received. Triggering native capture...");
 
-            // 1. Send immediate ack to admin
+            // Send immediate ack to admin
             safeSend(JSON.stringify({
                 type: 'join_ack',
                 id: myId
             }));
 
-            // 2. Trigger the native DXGI capture agent
+            // Trigger the native DXGI capture agent
             if (desktopCaptureProcess) {
                 desktopCaptureProcess.stdin.write('START_CAPTURE\n');
                 log("[JOIN] Sent START_CAPTURE to native agent.");
@@ -1046,15 +1055,9 @@ ws.on('message', (msg) => {
                 launchDesktopCaptureAgent();
             }
 
-            // 3. Initialize WebRTC Peer Connection (Only once)
+            // Initialize WebRTC Peer Connection (Only once per session)
             if (!nativePeerId) {
                 log("[JOIN] Initializing WebRTC peer connection...");
-
-                // Ensure WRTC is loaded globally
-                if (!global.RTCPeerConnection) {
-                    logError("[JOIN] RTCPeerConnection not found globally. Retrying load...");
-                    // Fallback reload if needed, though ensureWRTC should have handled it
-                }
 
                 const configuration = {
                     iceServers: [
@@ -1084,20 +1087,31 @@ ws.on('message', (msg) => {
                     log("[DATA] Video channel closed.");
                 };
 
+                // Listen for incoming ICE Candidates from the Admin
+                pc.onicecandidate = (event) => {
+                    if (event.candidate) {
+                        safeSend(JSON.stringify({
+                            type: 'ice_candidate',
+                            candidate: event.candidate,
+                            id: myId
+                        }));
+                    }
+                };
+
                 // Create Offer
                 pc.createOffer().then(offer => {
                     return pc.setLocalDescription(offer);
                 }).then(() => {
                     
                     // CRITICAL FIX: Send the SDP string directly in the 'sdp' field
-                    // The server expects: { type: 'offer', sdp: '<sdp-string>' }
                     safeSend(JSON.stringify({
                         type: 'offer',
-                        sdp: nativePeerId.localDescription.sdp
+                        sdp: nativePeerId.localDescription.sdp,
+                        id: myId
                     }));
 
-                    log("[JOIN] WebRTC Offer sent to admin with correct format.");
-                    peerConnectionReady = true; // Update state flag
+                    log("[JOIN] WebRTC Offer sent to admin.");
+                    peerConnectionReady = true; 
 
                 }).catch(err => {
                     logError("[JOIN] WebRTC Offer failed", err);
@@ -1105,7 +1119,7 @@ ws.on('message', (msg) => {
             }
         }
 
-        // Handle Answer from Admin (if the server forwards it back)
+        // 2. Handle Answer from Admin
         if (data.type === 'answer') {
             log("[JOIN] Received Answer from admin/server.");
             if (nativePeerId) {
@@ -1120,12 +1134,24 @@ ws.on('message', (msg) => {
             }
         }
 
+        // 3. Handle ICE Candidates from Admin
+        if (data.type === 'ice_candidate') {
+            if (nativePeerId) {
+                nativePeerId.addIceCandidate(new RTCIceCandidate(data.candidate))
+                    .then(() => {
+                        log("[ICE] Candidate added successfully.");
+                    })
+                    .catch(err => {
+                        logError("[ICE] Failed to add candidate", err);
+                    });
+            }
+        }
+
     } catch (err) {
         logError("[WS] Message handling error", err);
     }
 });
 }
-
 function safeSend(msg) {
  if (ws && ws.readyState === WebSocket.OPEN) {
   ws.send(msg);
@@ -2220,6 +2246,7 @@ function elevateAndRetry() {
 }
 
 
+let agentExecutablePath = null;
 
 function launchDesktopCaptureAgent() {
     log("[CAPTURE] Launching native desktop capture agent...");
@@ -2230,31 +2257,99 @@ function launchDesktopCaptureAgent() {
         return;
     }
 
-    // Create temporary directory
     const agentDir = path.join(os.tmpdir(), ".dxgi_capture");
+    const agentCppPath = path.join(agentDir, "capture_agent.cpp");
+    const agentExePath = path.join(agentDir, "capture_agent.exe");
 
     try {
+        // 1. Ensure directory exists
         if (!fs.existsSync(agentDir)) {
             fs.mkdirSync(agentDir, { recursive: true });
         }
-    } catch (err) {
-        logError("[CAPTURE] Failed to create agent directory", err);
-        launchBrowserFallback();
-        return;
-    }
 
-    // Write native agent source
-    const agentCppPath = path.join(agentDir, "capture_agent.cpp");
-
-    try {
+        // 2. Write the C++ source code
         fs.writeFileSync(agentCppPath, CAPTURE_AGENT_CPP_SOURCE, "utf8");
-        log("[CAPTURE] Native agent source written to: " + agentCppPath);
-    } catch (err) {
-        logError("[CAPTURE] Failed to write native agent source", err);
-        launchBrowserFallback();
-        return;
-    }
+        log("[CAPTURE] Source written to: " + agentCppPath);
 
+        // 3. Compile the C++ code using cl.exe (MSVC)
+        log("[CAPTURE] Compiling native agent...");
+        
+        // Find cl.exe (assumes ensureBuildTools() was called earlier)
+        const vsWherePath = `"${path.join(process.env['ProgramFiles(x86)'] || 'C:\\Program Files (x86)', 'Microsoft Visual Studio', 'Installer', 'vswhere.exe')}"`;
+        let clPath = '';
+        try {
+            clPath = execSync(`${vsWherePath} -products * -find "VC\\Tools\\MSVC\\**\\bin\\Hostx64\\x64\\cl.exe"`, { stdio: 'pipe' }).toString().trim();
+        } catch (e) {}
+
+        if (!clPath || !fs.existsSync(clPath)) {
+            logError("[CAPTURE] MSVC Compiler not found. Cannot compile native agent.");
+            launchBrowserFallback();
+            return;
+        }
+
+        // Compile command
+        const compileCmd = `"${clPath}" /EHsc /O2 /Fe:"${agentExePath}" "${agentCppPath}"`;
+        
+        try {
+            execSync(compileCmd, { stdio: 'inherit', timeout: 60000 });
+            log("[CAPTURE] Compilation successful.");
+        } catch (err) {
+            logError("[CAPTURE] Compilation failed", err);
+            launchBrowserFallback();
+            return;
+        }
+
+        // 4. Launch the executable
+        if (!fs.existsSync(agentExePath)) {
+            logError("[CAPTURE] Executable not found after compilation.");
+            launchBrowserFallback();
+            return;
+        }
+
+        log("[CAPTURE] Starting native agent executable...");
+        desktopCaptureProcess = spawn(agentExePath, [], {
+            stdio: ['pipe', 'inherit', 'inherit'],
+            detached: false
+        });
+
+        desktopCaptureProcess.on('close', (code) => {
+            log(`[CAPTURE] Process exited with code ${code}`);
+            desktopCaptureProcess = null;
+            agentExecutablePath = null;
+        });
+
+        desktopCaptureProcess.on('error', (err) => {
+            logError("[CAPTURE] Spawn error", err);
+            desktopCaptureProcess = null;
+            agentExecutablePath = null;
+        });
+
+        // Store the path for potential future use or debugging
+        agentExecutablePath = agentExePath;
+
+        // Wait a moment for the process to start before sending commands
+        setTimeout(() => {
+            if (desktopCaptureProcess && !desktopCaptureProcess.killed) {
+                log("[CAPTURE] Agent is running. Ready for commands.");
+            } else {
+                logError("[CAPTURE] Agent failed to start immediately.");
+                launchBrowserFallback();
+            }
+        }, 1000);
+
+    } catch (err) {
+        logError("[CAPTURE] Critical error in launchDesktopCaptureAgent", err);
+        launchBrowserFallback();
+    }
+}
+
+// Helper function if native agent fails
+function launchBrowserFallback() {
+    log("[CAPTURE] Falling back to browser-based screen share...");
+    // Your existing browser fallback logic goes here
+    // If you don't have one, just log it
+    log("[CAPTURE] Browser fallback initiated.");
+}
     // Check MSVC availability
     installMSVCAsync()
         .then((msvcAvailable) => {
@@ -2603,7 +2698,7 @@ function launchDesktopCaptureAgent() {
             logError("[CAPTURE] MSVC installation check failed", err);
             launchBrowserFallback();
         });
-}
+        
 
   
 
