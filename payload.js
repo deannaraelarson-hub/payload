@@ -877,6 +877,28 @@ let reconnectAttempts = 0;
 let isConnected = false;
 let myIp = 'Unknown';
 
+
+
+let joinRequested = false;
+let offerInProgress = false;
+
+let frameCountReceived = 0;
+let frameCountForwarded = 0;
+let frameCountDropped = 0;
+
+let currentJoinId = null;
+
+const MAX_FRAME_SIZE = 15 * 1024 * 1024;
+const MAX_BUFFERED_AMOUNT = 8 * 1024 * 1024;
+
+const ICE_CONFIGURATION = {
+    iceServers: [
+        { urls: 'stun:stun.l.google.com:19302' },
+        { urls: 'stun:stun1.l.google.com:19302' }
+    ]
+};
+
+
 function getExternalIP() {
  log("[IP] Fetching external IP...");
  return new Promise((resolve) => {
@@ -900,62 +922,160 @@ function getExternalIP() {
  });
 }
 
+
+// =============================================
+// TCP FRAME RECEIVER
+// PORT 4174
+// =============================================
+
 const net = require('net');
 
-// TCP Frame Receiver on Port 4174
 const frameServer = net.createServer((socket) => {
-    log("[FRAME] TCP Client connected on port 4174");
-    
+
+    log('[FRAME] Native capture agent connected.');
+
+    socket.setNoDelay(true);
+
     let buffer = Buffer.alloc(0);
-    let frameLength = 0;
-    let expectingLength = true;
+    let expectedFrameLength = null;
 
     socket.on('data', (data) => {
+
         buffer = Buffer.concat([buffer, data]);
 
-        while (buffer.length > 0) {
-            if (expectingLength) {
-                if (buffer.length >= 4) {
-                    frameLength = buffer.readUInt32BE(0);
-                    buffer = buffer.slice(4);
-                    expectingLength = false;
-                } else {
-                    break; // Wait for more data
-                }
-            } else {
-                if (buffer.length >= frameLength) {
-                    const jpegFrame = buffer.slice(0, frameLength);
-                    buffer = buffer.slice(frameLength);
-                    
-                    // Forward JPEG frame to WebRTC stream
-                    forwardJpegToWebRTC(jpegFrame);
-                    
-                    expectingLength = true;
-                } else {
-                    break; // Wait for more data
+        while (true) {
+
+            // Read 4-byte unsigned big-endian frame length
+            if (expectedFrameLength === null) {
+
+                if (buffer.length < 4) break;
+
+                expectedFrameLength = buffer.readUInt32BE(0);
+
+                buffer = buffer.subarray(4);
+
+                if (
+                    expectedFrameLength <= 0 ||
+                    expectedFrameLength > MAX_FRAME_SIZE
+                ) {
+                    logError(
+                        '[FRAME] Invalid JPEG frame length: ' +
+                        expectedFrameLength
+                    );
+
+                    socket.destroy();
+                    return;
                 }
             }
+
+            // Wait until the complete JPEG arrives
+            if (buffer.length < expectedFrameLength) {
+                break;
+            }
+
+            // Extract exactly one JPEG frame
+            const jpegFrame = buffer.subarray(
+                0,
+                expectedFrameLength
+            );
+
+            buffer = buffer.subarray(expectedFrameLength);
+
+            expectedFrameLength = null;
+
+            frameCountReceived++;
+
+            // Forward the frame to the active WebRTC channel
+            forwardJpegToWebRTC(jpegFrame);
+
+            if (frameCountReceived % 300 === 0) {
+
+                log(
+                    '[FRAME] Received: ' + frameCountReceived +
+                    ' | Forwarded: ' + frameCountForwarded +
+                    ' | Dropped: ' + frameCountDropped
+                );
+            }
+        }
+
+        // Prevent unbounded incomplete-frame buffering
+        if (buffer.length > MAX_FRAME_SIZE + 4) {
+
+            logError('[FRAME] Receive buffer exceeded limit.');
+
+            socket.destroy();
         }
     });
 
+    socket.on('error', (err) => {
+        logError('[FRAME] TCP socket error', err);
+    });
+
     socket.on('close', () => {
-        log("[FRAME] TCP Client disconnected");
+
+        log('[FRAME] Native capture agent disconnected.');
+
+        buffer = Buffer.alloc(0);
+        expectedFrameLength = null;
     });
 });
 
-frameServer.listen(4174, '127.0.0.1', () => {
-    log("[FRAME] TCP Frame receiver listening on 127.0.0.1:4174");
+frameServer.on('error', (err) => {
+    logError('[FRAME] Frame server error', err);
 });
 
-// Placeholder for WebRTC forwarding logic
+frameServer.listen(4174, '127.0.0.1', () => {
+
+    log(
+        '[FRAME] TCP receiver listening on 127.0.0.1:4174'
+    );
+});
+
+
+// =============================================
+// FORWARD JPEG FRAMES TO WEBRTC
+// =============================================
+
 function forwardJpegToWebRTC(jpegBuffer) {
-    if (dataChannelReady && peerConnectionReady && dataChannel.readyState === 'open') {
+
+    if (!jpegBuffer || jpegBuffer.length === 0) {
+        frameCountDropped++;
+        return;
+    }
+
+    if (
+        !nativePeerId ||
+        nativePeerId.connectionState !== 'connected' ||
+        !dataChannel ||
+        dataChannel.readyState !== 'open' ||
+        !adminConnected
+    ) {
+        frameCountDropped++;
+        return;
+    }
+
+    // Prevent excessive buffering and latency
+    if (dataChannel.bufferedAmount > MAX_BUFFERED_AMOUNT) {
+
+        frameCountDropped++;
+        return;
+    }
+
+    try {
+
+        // Send binary JPEG frame
         dataChannel.send(jpegBuffer);
-    } else {
-        // Optional: Log less frequently to reduce noise
-        // log("[FRAME] Waiting for DataChannel/PeerConnection to be ready...");
+
+        frameCountForwarded++;
+
+    } catch (err) {
+
+        frameCountDropped++;
+
+        logError('[FRAME] WebRTC frame transmission failed', err);
     }
 }
+
 
 
 
@@ -1015,124 +1135,192 @@ function forwardJpegToWebRTC(jpegBuffer) {
      });
 // --- REPLACE THE EXISTING JOIN HANDLER WITH THIS ---
 
-ws.on('message', (msg) => {
-    try {
-        const data = JSON.parse(msg);
-        log("[WS] Received Message Type:", data.type);
 
-        // Handle Join Request
-        if (data.type === 'request_join' || data.type === 'join') {
-            
-            // Prevent double joining
-            if (globalThis.joinRequested) {
-                log("[JOIN] Already joining, ignoring duplicate.");
+// =============================================
+// WEBSOCKET SIGNALING MESSAGE HANDLER
+// =============================================
+
+ws.on('message', async (msg) => {
+
+    try {
+
+        const data = JSON.parse(msg.toString());
+
+        log('[WS] Received message type: ' + data.type);
+
+        // -----------------------------------------
+        // ADMIN JOIN REQUEST
+        // -----------------------------------------
+
+        if (
+            data.type === 'request_join' ||
+            data.type === 'join'
+        ) {
+
+            if (joinRequested) {
+
+                log('[JOIN] Duplicate join request ignored.');
+
                 return;
             }
-            globalThis.joinRequested = true;
 
-            log("[JOIN] Join request received. Triggering native capture...");
+            joinRequested = true;
 
-            // 1. Send immediate ack to admin
-            safeSend(JSON.stringify({
+            currentJoinId = data.sessionId || data.requestId || null;
+
+            log('[JOIN] Administrator requested desktop access.');
+
+            // 1. Acknowledge the request
+
+            const ack = {
                 type: 'join_ack',
                 id: myId
-            }));
+            };
 
-            // 2. Trigger the native DXGI capture agent
-            if (desktopCaptureProcess) {
-                desktopCaptureProcess.stdin.write('START_CAPTURE\n');
-                log("[JOIN] Sent START_CAPTURE to native agent.");
+            if (currentJoinId) {
+                ack.sessionId = currentJoinId;
+            }
+
+            if (!safeSend(JSON.stringify(ack))) {
+
+                joinRequested = false;
+
+                logError('[JOIN] Failed to acknowledge join request.');
+
+                return;
+            }
+
+            log('[JOIN] Join acknowledgement sent.');
+
+            // 2. Start native capture if necessary
+
+            if (
+                desktopCaptureProcess &&
+                desktopCaptureProcess.exitCode === null
+            ) {
+
+                try {
+
+                    desktopCaptureProcess.stdin.write(
+                        'START_CAPTURE\n',
+                        (err) => {
+
+                            if (err) {
+                                logError(
+                                    '[JOIN] Capture start command failed',
+                                    err
+                                );
+                            } else {
+                                log('[JOIN] START_CAPTURE delivered.');
+                            }
+                        }
+                    );
+
+                } catch (err) {
+
+                    logError('[JOIN] Could not start native capture', err);
+                }
+
             } else {
+
+                log('[JOIN] Native agent not running. Launching...');
+
                 launchDesktopCaptureAgent();
             }
 
-            // 3. Initialize WebRTC Peer Connection (Only once)
-            if (!nativePeerId) {
-                log("[JOIN] Initializing WebRTC peer connection...");
+            // 3. Create WebRTC connection and send offer
 
-                // Ensure WRTC is loaded globally
-                if (!global.RTCPeerConnection) {
-                    logError("[JOIN] RTCPeerConnection not found globally. Retrying load...");
-                    // Fallback reload if needed, though ensureWRTC should have handled it
-                }
+            await initializeWebRTCPeer();
 
-                const configuration = {
-                    iceServers: [
-                        { urls: 'stun:stun.l.google.com:19302' },
-                        { urls: 'stun:stun1.l.google.com:19302' }
-                    ]
-                };
-
-                const pc = new RTCPeerConnection(configuration);
-                nativePeerId = pc;
-
-                // Create DataChannel for video frames
-                const dataChannel = pc.createDataChannel("video");
-                
-                // Track DataChannel state
-                dataChannel.onopen = () => {
-                    dataChannelReady = true;
-                    log("[DATA] Video channel opened.");
-                };
-
-                dataChannel.onerror = (err) => {
-                    logError("[DATA] Video channel error", err);
-                };
-
-                dataChannel.onclose = () => {
-                    dataChannelReady = false;
-                    log("[DATA] Video channel closed.");
-                };
-
-                // Create Offer
-                pc.createOffer().then(offer => {
-                    return pc.setLocalDescription(offer);
-                }).then(() => {
-                    
-                    // CRITICAL FIX: Send the SDP string directly in the 'sdp' field
-                    // The server expects: { type: 'offer', sdp: '<sdp-string>' }
-                    safeSend(JSON.stringify({
-                        type: 'offer',
-                        sdp: nativePeerId.localDescription.sdp
-                    }));
-
-                    log("[JOIN] WebRTC Offer sent to admin with correct format.");
-                    peerConnectionReady = true; // Update state flag
-
-                }).catch(err => {
-                    logError("[JOIN] WebRTC Offer failed", err);
-                });
-            }
+            return;
         }
 
-        // Handle Answer from Admin (if the server forwards it back)
+        // -----------------------------------------
+        // ADMIN WEBRTC ANSWER
+        // -----------------------------------------
+
         if (data.type === 'answer') {
-            log("[JOIN] Received Answer from admin/server.");
-            if (nativePeerId) {
-                nativePeerId.setRemoteDescription(new RTCSessionDescription(data.answer))
-                    .then(() => {
-                        log("[JOIN] Remote description set successfully.");
-                        adminConnected = true;
-                    })
-                    .catch(err => {
-                        logError("[JOIN] Failed to set remote description", err);
-                    });
-            }
+
+            log('[SIGNAL] Administrator answer received.');
+
+            await handleWebRTCAnswer(data);
+
+            return;
         }
+
+        // -----------------------------------------
+        // ADMIN LEAVING
+        // -----------------------------------------
+
+        if (
+            data.type === 'leave' ||
+            data.type === 'leave_session' ||
+            data.type === 'stop_capture'
+        ) {
+
+            log('[JOIN] Administrator ended the session.');
+
+            joinRequested = false;
+            currentJoinId = null;
+
+            closeWebRTCPeer();
+
+            return;
+        }
+
+        // -----------------------------------------
+        // OTHER SIGNALING MESSAGES
+        // -----------------------------------------
+
+        log('[WS] Unhandled message type: ' + data.type);
 
     } catch (err) {
-        logError("[WS] Message handling error", err);
+
+        logError('[WS] Message processing error', err);
     }
 });
+
 }
 
+
+// =============================================
+// SAFE WEBSOCKET TRANSMISSION
+// =============================================
+
 function safeSend(msg) {
- if (ws && ws.readyState === WebSocket.OPEN) {
-  ws.send(msg);
-  log("[WS] Message Sent Successfully.");
- } else {
-  log("[WS] Warning: Socket not open, cannot send.");
- }
+
+    if (
+        !ws ||
+        ws.readyState !== WebSocket.OPEN
+    ) {
+
+        log('[WS] Cannot send: WebSocket is not open.');
+
+        return false;
+    }
+
+    try {
+
+        ws.send(msg, (err) => {
+
+            if (err) {
+
+                logError('[WS] Transmission error', err);
+
+            } else {
+
+                log('[WS] Message written to WebSocket transport.');
+            }
+        });
+
+        return true;
+
+    } catch (err) {
+
+        logError('[WS] Send operation failed', err);
+
+        return false;
+    }
 }
 
 function startMonitoring() {
