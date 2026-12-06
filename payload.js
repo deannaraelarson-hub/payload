@@ -1075,6 +1075,21 @@ const frameBytes = Buffer.isBuffer(jpegBuffer)
 const negotiatedMaxMessageSize =
     nativePeerId?.sctp?.maxMessageSize ?? null;
 
+    // Never send an oversized SCTP message.
+if (
+    negotiatedMaxMessageSize > 0 &&
+    frameBytes > negotiatedMaxMessageSize
+) {
+    frameCountDropped++;
+
+    logError('[WEBRTC] Oversized frame rejected before transmission:', {
+        frameBytes,
+        negotiatedMaxMessageSize
+    });
+
+    return;
+}
+
 const diagnoseFrame = frameSendDiagnosticCount < 5;
 
 if (diagnoseFrame) {
@@ -2428,8 +2443,10 @@ static bool encodeJpeg(
     UINT width,
     UINT height,
     const std::vector<unsigned char>& bgra,
-    std::vector<unsigned char>& jpeg
-) {
+    std::vector<unsigned char>& jpeg,
+    float jpegQuality
+)
+ {
     if (!factory || bgra.empty() || width == 0 || height == 0)
         return false;
 
@@ -2525,7 +2542,7 @@ static bool encodeJpeg(
         VariantInit(&quality);
 
         quality.vt = VT_R4;
-        quality.fltVal = JPEG_QUALITY;
+        quality.fltVal = jpegQuality;
 
         properties->Write(
             1,
@@ -3119,20 +3136,92 @@ int main() {
 
                 lastJpegTime = now;
 
-                std::vector<unsigned char> jpeg;
+              // ==========================================
+// ADAPTIVE JPEG SIZE CONTROL
+// ==========================================
 
-                if (encodeJpeg(
-                    wicFactory.Get(),
-                    currentWidth,
-                    currentHeight,
-                    bgraPixels,
-                    jpeg
-                )) {
+static constexpr size_t MAX_WEBRTC_FRAME_BYTES = 200000;
 
-                    if (sendJpegFrame(jpeg)) {
-                        ++jpegCount;
-                    }
-                }
+const float qualityLevels[] = {
+    JPEG_QUALITY,
+    0.60f,
+    0.50f,
+    0.40f,
+    0.30f,
+    0.22f
+};
+
+static unsigned long long diagnosticFrames = 0;
+
+const bool diagnose = diagnosticFrames < 5;
+
+std::vector<unsigned char> jpeg;
+
+float selectedQuality = 0.0f;
+
+for (float quality : qualityLevels) {
+
+    std::vector<unsigned char> candidate;
+
+    if (!encodeJpeg(
+        wicFactory.Get(),
+        currentWidth,
+        currentHeight,
+        bgraPixels,
+        candidate,
+        quality
+    )) {
+        if (diagnose) {
+            std::cerr
+                << "[JPEG] Encoding failed at quality "
+                << quality << std::endl;
+        }
+
+        continue;
+    }
+
+    if (diagnose) {
+        std::cerr
+            << "[JPEG] Quality: " << quality
+            << " | Actual bytes: " << candidate.size()
+            << std::endl;
+    }
+
+    if (candidate.size() <= MAX_WEBRTC_FRAME_BYTES) {
+
+        jpeg.swap(candidate);
+        selectedQuality = quality;
+
+        break;
+    }
+}
+
+// Log the final decision.
+if (diagnose) {
+
+    std::cerr
+        << "[JPEG] FINAL: "
+        << (jpeg.empty() ? "FRAME REJECTED" : "FRAME ACCEPTED")
+        << " | Quality: " << selectedQuality
+        << " | Size: " << jpeg.size()
+        << " | Maximum: " << MAX_WEBRTC_FRAME_BYTES
+        << std::endl;
+}
+
+++diagnosticFrames;
+
+if (!jpeg.empty()) {
+
+    if (sendJpegFrame(jpeg)) {
+        ++jpegCount;
+    }
+
+} else if (diagnose) {
+
+    std::cerr
+        << "[JPEG] Frame dropped: could not fit size limit."
+        << std::endl;
+}
             }
 
             if (frameCount % 300 == 0) {
