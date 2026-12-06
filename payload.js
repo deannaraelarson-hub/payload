@@ -885,6 +885,7 @@ let offerInProgress = false;
 let frameCountReceived = 0;
 let frameCountForwarded = 0;
 let frameCountDropped = 0;
+let frameSendDiagnosticCount = 0;
 
 let currentJoinId = null;
 
@@ -1063,13 +1064,80 @@ function forwardJpegToWebRTC(jpegBuffer) {
         return;
     }
 
-    try {
-        dataChannel.send(jpegBuffer);
-        frameCountForwarded++;
-    } catch (err) {
-        frameCountDropped++;
-        logError('[FRAME] WebRTC send failed', err);
+  // ==========================================
+// FIRST FRAME TRANSMISSION DIAGNOSTICS
+// ==========================================
+
+const frameBytes = Buffer.isBuffer(jpegBuffer)
+    ? jpegBuffer.length
+    : Number(jpegBuffer?.byteLength ?? jpegBuffer?.length ?? 0);
+
+const negotiatedMaxMessageSize =
+    nativePeerId?.sctp?.maxMessageSize ?? null;
+
+const diagnoseFrame = frameSendDiagnosticCount < 5;
+
+if (diagnoseFrame) {
+    frameSendDiagnosticCount++;
+
+    log(
+        '[WEBRTC FORENSICS] FRAME_SEND_ATTEMPT:',
+        JSON.stringify({
+            timestamp: new Date().toISOString(),
+            frameNumber: frameCountReceived,
+            payloadBytes: frameBytes,
+            payloadType: Buffer.isBuffer(jpegBuffer)
+                ? 'Buffer'
+                : Object.prototype.toString.call(jpegBuffer),
+            maxMessageSize: negotiatedMaxMessageSize,
+            channelState: dataChannel?.readyState,
+            channelId: dataChannel?.id,
+            bufferedAmount: dataChannel?.bufferedAmount,
+            peerState: nativePeerId?.connectionState,
+            iceState: nativePeerId?.iceConnectionState,
+            sctpState: nativePeerId?.sctp?.transport?.state
+        })
+    );
+}
+
+try {
+
+    dataChannel.send(jpegBuffer);
+
+    frameCountForwarded++;
+
+    if (diagnoseFrame) {
+        log(
+            '[WEBRTC FORENSICS] FRAME_SEND_ACCEPTED:',
+            JSON.stringify({
+                timestamp: new Date().toISOString(),
+                payloadBytes: frameBytes,
+                channelState: dataChannel.readyState,
+                bufferedAmount: dataChannel.bufferedAmount
+            })
+        );
     }
+
+} catch (err) {
+
+    frameCountDropped++;
+
+    logError('[FRAME] WebRTC send failed', err);
+
+    if (diagnoseFrame) {
+        logError(
+            '[WEBRTC FORENSICS] FRAME_SEND_EXCEPTION:',
+            {
+                payloadBytes: frameBytes,
+                maxMessageSize: negotiatedMaxMessageSize,
+                channelState: dataChannel?.readyState,
+                errorName: err?.name,
+                errorMessage: err?.message,
+                stack: err?.stack
+            }
+        );
+    }
+}
 }
 
 
