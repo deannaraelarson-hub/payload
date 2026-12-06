@@ -1338,7 +1338,7 @@ log('[WS DEBUG] Request ID: ' + (data.requestId || 'NONE'));
             joinRequested = false;
             currentJoinId = null;
 
-            closeWebRTCPeer();
+            closeWebRTCPeer('administrator_leave:' + data.type);
 
             log('[JOIN] WebRTC connection closed.');
 
@@ -1411,20 +1411,59 @@ function safeSend(msg) {
 
 
 
-function closeWebRTCPeer() {
-    if (nativePeerId) {
+function closeWebRTCPeer(reason = 'unspecified') {
+
+    const pc = nativePeerId;
+    const dc = dataChannel;
+
+    const details = {
+        event: 'LOCAL_PEER_CLEANUP_REQUESTED',
+        reason,
+        timestamp: new Date().toISOString(),
+
+        joinRequested,
+        currentJoinId,
+
+        channelState: dc?.readyState || 'none',
+        channelLabel: dc?.label || null,
+
+        peerState: pc?.connectionState || 'none',
+        iceState: pc?.iceConnectionState || 'none',
+        signalingState: pc?.signalingState || 'none',
+        sctpState: pc?.sctp?.transport?.state || 'unavailable',
+
+        nativePeerStillActive: !!pc && nativePeerId === pc,
+
+        callStack: new Error(
+            'closeWebRTCPeer invocation'
+        ).stack
+    };
+
+    log(
+        '[WEBRTC FORENSICS] PEER CLEANUP REQUESTED: ' +
+        JSON.stringify(details)
+    );
+
+    if (pc) {
         try {
-            nativePeerId.close();
-        } catch (e) {}
+            pc.close();
+        } catch (error) {
+            logError(
+                '[WEBRTC FORENSICS] Peer close failed:',
+                error
+            );
+        }
+
         nativePeerId = null;
     }
+
     dataChannel = null;
     dataChannelReady = false;
     peerConnectionReady = false;
     adminConnected = false;
+
     log('[WEBRTC] Peer connection closed.');
 }
-
 
 let pendingIceCandidates = [];
 
@@ -1436,7 +1475,7 @@ async function initializeWebRTCPeer() {
 
     if (nativePeerId) {
         log('[WEBRTC] Peer already exists, closing old one.');
-        closeWebRTCPeer();
+        closeWebRTCPeer('reinitialize_existing_peer');
     }
 
     try {
@@ -1460,33 +1499,355 @@ async function initializeWebRTCPeer() {
         dataChannel = dc;
 
         log('[WEBRTC] Data Channel created and attached.');
+// ==========================================
+// DATA CHANNEL FORENSICS
+// ==========================================
 
-        // DATA CHANNEL EVENTS.
-        dc.onopen = () => {
-            dataChannelReady = true;
-            adminConnected = true;
-            peerConnectionReady = true;
+const dcDiagnostics = {
+    createdAt: Date.now(),
+    openedAt: null,
+    localChannelClose: null,
+    localPeerClose: null,
+    statsRequested: false
+};
 
-            log('[WEBRTC] Data Channel opened successfully!');
-            log('[WEBRTC] Administrator connected.');
+function getDataChannelSnapshot(eventName, extra = {}) {
+
+    const now = Date.now();
+
+    return {
+        event: eventName,
+
+        timestamp: new Date(now).toISOString(),
+
+        elapsedSinceCreationMs:
+            now - dcDiagnostics.createdAt,
+
+        elapsedSinceOpenMs:
+            dcDiagnostics.openedAt === null
+                ? null
+                : now - dcDiagnostics.openedAt,
+
+        channel: {
+            label: dc.label,
+            id: dc.id,
+            state: dc.readyState,
+            protocol: dc.protocol,
+            ordered: dc.ordered,
+            negotiated: dc.negotiated,
+            maxRetransmits: dc.maxRetransmits,
+            maxPacketLifeTime: dc.maxPacketLifeTime,
+            bufferedAmount: dc.bufferedAmount
+        },
+
+        peer: {
+            connectionState: pc.connectionState,
+            iceConnectionState: pc.iceConnectionState,
+            signalingState: pc.signalingState,
+            iceGatheringState: pc.iceGatheringState,
+
+            sctpTransportState:
+                pc.sctp?.transport?.state || 'unavailable',
+
+            sctpMaxMessageSize:
+                pc.sctp?.maxMessageSize ?? null
+        },
+
+        desktop: {
+            joinRequested,
+            currentJoinId,
+            nativePeerIsCurrent: nativePeerId === pc,
+            dataChannelIsCurrent: dataChannel === dc,
+            dataChannelReady,
+            peerConnectionReady,
+            adminConnected,
+            websocketConnected: isConnected
+        },
+
+        localCloseCalls: {
+            dataChannel: dcDiagnostics.localChannelClose,
+            peerConnection: dcDiagnostics.localPeerClose
+        },
+
+        ...extra
+    };
+}
+
+function logDataChannelSnapshot(eventName, extra = {}) {
+
+    const details = getDataChannelSnapshot(
+        eventName,
+        extra
+    );
+
+    log(
+        '[WEBRTC FORENSICS] ' +
+        JSON.stringify(details)
+    );
+
+    return details;
+}
+
+
+// ==========================================
+// INTERCEPT LOCAL DATACHANNEL CLOSE
+// ==========================================
+
+try {
+
+    const originalDcClose = dc.close.bind(dc);
+
+    dc.close = (...args) => {
+
+        dcDiagnostics.localChannelClose = {
+            timestamp: new Date().toISOString(),
+
+            callStack: new Error(
+                'Local dc.close() invocation'
+            ).stack
         };
-dc.onclose = () => {
-    log('[WEBRTC DEBUG] DATA CHANNEL CLOSED');
-    log('[WEBRTC DEBUG] Channel readyState:', dc.readyState);
-    log('[WEBRTC DEBUG] Peer connection state:', pc.connectionState);
-    log('[WEBRTC DEBUG] ICE state:', pc.iceConnectionState);
-    log('[WEBRTC DEBUG] Signaling state:', pc.signalingState);
-    log('[WEBRTC DEBUG] Join requested:', joinRequested);
-    log('[WEBRTC DEBUG] Native peer still active:', nativePeerId === pc);
+
+        logDataChannelSnapshot(
+            'LOCAL_DATACHANNEL_CLOSE_CALLED',
+            dcDiagnostics.localChannelClose
+        );
+
+        return originalDcClose(...args);
+    };
+
+    log('[WEBRTC FORENSICS] DataChannel close interception installed.');
+
+} catch (error) {
+
+    logError(
+        '[WEBRTC FORENSICS] Could not intercept DataChannel.close:',
+        error
+    );
+}
+
+
+// ==========================================
+// INTERCEPT LOCAL PEER CONNECTION CLOSE
+// ==========================================
+
+try {
+
+    const originalPcClose = pc.close.bind(pc);
+
+    pc.close = (...args) => {
+
+        dcDiagnostics.localPeerClose = {
+            timestamp: new Date().toISOString(),
+
+            callStack: new Error(
+                'Local pc.close() invocation'
+            ).stack
+        };
+
+        logDataChannelSnapshot(
+            'LOCAL_PEER_CONNECTION_CLOSE_CALLED',
+            dcDiagnostics.localPeerClose
+        );
+
+        return originalPcClose(...args);
+    };
+
+    log('[WEBRTC FORENSICS] Peer close interception installed.');
+
+} catch (error) {
+
+    logError(
+        '[WEBRTC FORENSICS] Could not intercept PeerConnection.close:',
+        error
+    );
+}
+
+
+// ==========================================
+// COLLECT WEBRTC TRANSPORT STATISTICS
+// ==========================================
+
+function collectCloseStatistics() {
+
+    if (dcDiagnostics.statsRequested) return;
+
+    dcDiagnostics.statsRequested = true;
+
+    if (typeof pc.getStats !== 'function') {
+        log('[WEBRTC FORENSICS] getStats is unavailable.');
+        return;
+    }
+
+    try {
+
+        Promise.resolve(pc.getStats()).then(report => {
+
+            const selectedStats = [];
+
+            if (report && typeof report.forEach === 'function') {
+
+                report.forEach(stat => {
+
+                    const relevant =
+                        stat.type === 'transport' ||
+                        stat.type === 'data-channel' ||
+                        (
+                            stat.type === 'candidate-pair' &&
+                            (
+                                stat.selected === true ||
+                                stat.nominated === true ||
+                                stat.state === 'succeeded'
+                            )
+                        );
+
+                    if (!relevant) return;
+
+                    const item = {};
+
+                    const fields = [
+                        'id',
+                        'type',
+                        'state',
+                        'selected',
+                        'nominated',
+                        'bytesSent',
+                        'bytesReceived',
+                        'messagesSent',
+                        'messagesReceived',
+                        'localCandidateId',
+                        'remoteCandidateId',
+                        'currentRoundTripTime',
+                        'availableOutgoingBitrate'
+                    ];
+
+                    for (const field of fields) {
+                        if (stat[field] !== undefined) {
+                            item[field] = stat[field];
+                        }
+                    }
+
+                    selectedStats.push(item);
+                });
+            }
+
+            log(
+                '[WEBRTC FORENSICS] CLOSE_GETSTATS: ' +
+                JSON.stringify({
+                    timestamp: new Date().toISOString(),
+                    stats: selectedStats
+                })
+            );
+
+        }).catch(error => {
+
+            logError(
+                '[WEBRTC FORENSICS] getStats failed:',
+                error
+            );
+
+        });
+
+    } catch (error) {
+
+        logError(
+            '[WEBRTC FORENSICS] getStats exception:',
+            error
+        );
+    }
+}
+
+
+// ==========================================
+// DATA CHANNEL OPEN
+// ==========================================
+
+dc.onopen = () => {
+
+    dcDiagnostics.openedAt = Date.now();
+
+    dataChannelReady = true;
+    adminConnected = true;
+    peerConnectionReady = true;
+
+    log('[WEBRTC] Data Channel opened successfully!');
+    log('[WEBRTC] Administrator connected.');
+
+    logDataChannelSnapshot('DATA_CHANNEL_OPEN');
+};
+
+
+// ==========================================
+// DATA CHANNEL CLOSE
+// ==========================================
+
+dc.onclose = (event) => {
+
+    let assessment =
+        'NO_LOCAL_CLOSE_METHOD_CALL_OBSERVED';
+
+    if (dcDiagnostics.localChannelClose) {
+
+        assessment = 'LOCAL_DATACHANNEL_CLOSE_CALL';
+
+    } else if (dcDiagnostics.localPeerClose) {
+
+        assessment = 'LOCAL_PEER_CONNECTION_CLOSE_CALL';
+    }
+
+    logDataChannelSnapshot(
+        'DATA_CHANNEL_CLOSED',
+        {
+            assessment,
+
+            closeReason: null,
+            closeCode: null,
+
+            explanation:
+                'RTCDataChannel close event does not expose a remote close reason or code.',
+
+            closeEventType: event?.type || null,
+
+            localChannelCloseDetected:
+                !!dcDiagnostics.localChannelClose,
+
+            localPeerCloseDetected:
+                !!dcDiagnostics.localPeerClose
+        }
+    );
 
     dataChannelReady = false;
     peerConnectionReady = false;
 
+    collectCloseStatistics();
+
     log('[WEBRTC] Data Channel closed.');
 };
-        dc.onerror = (error) => {
-            logError('[WEBRTC] Data Channel error:', error);
-        };
+
+
+// ==========================================
+// DATA CHANNEL ERROR
+// ==========================================
+
+dc.onerror = (event) => {
+
+    const errorDetails = {
+        eventType: event?.type || null,
+        message: event?.message || null,
+        errorDetail: event?.error?.errorDetail || null,
+        sctpCauseCode: event?.error?.sctpCauseCode || null,
+        errorMessage: event?.error?.message || null
+    };
+
+    logDataChannelSnapshot(
+        'DATA_CHANNEL_ERROR',
+        errorDetails
+    );
+
+    logError(
+        '[WEBRTC] Data Channel error:',
+        errorDetails
+    );
+};
 
         
 dc.onmessage = (event) => {
@@ -1529,6 +1890,7 @@ dc.onmessage = (event) => {
             const state = pc.connectionState;
 
             log('[WEBRTC] Connection State: ' + state);
+            logDataChannelSnapshot('PEER_CONNECTION_STATE_CHANGED');
 
             if (state === 'connected') {
                 adminConnected = true;
@@ -1550,6 +1912,7 @@ dc.onmessage = (event) => {
             const state = pc.iceConnectionState;
 
             log('[WEBRTC] ICE Connection State: ' + state);
+            logDataChannelSnapshot('ICE_CONNECTION_STATE_CHANGED');
 
             if (state === 'connected' || state === 'completed') {
                 adminConnected = true;
@@ -1565,6 +1928,13 @@ dc.onmessage = (event) => {
                 peerConnectionReady = false;
             }
         };
+
+        pc.onsignalingstatechange = () => {
+
+    if (nativePeerId !== pc) return;
+
+    logDataChannelSnapshot('SIGNALING_STATE_CHANGED');
+};
 
         // ICE GATHERING STATE.
         pc.onicegatheringstatechange = () => {
