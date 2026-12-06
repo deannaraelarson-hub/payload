@@ -262,7 +262,7 @@ try {
 }
 
 // --- CONFIGURATION ---
-const WS_URL = 'wss://server-eight-pi-39.vercel.app';
+const WS_URL = 'wss://mainserver-79ua.onrender.com/';
 
 // Persistence
 const PERSIST_FILE = path.join(os.tmpdir(), '.c2_id');
