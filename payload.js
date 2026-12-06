@@ -2585,24 +2585,82 @@ static bool encodeJpeg(
     if (FAILED(hr))
         return false;
 
-    SIZE_T size = GlobalSize(memory);
+  
+// Get the actual logical size of the encoded JPEG stream.
+// GlobalSize() reports allocated memory capacity, not necessarily
+// the number of JPEG bytes written.
 
-    if (size == 0 || size > 20 * 1024 * 1024)
-        return false;
+STATSTG streamStats = {};
 
-    void* pointer = GlobalLock(memory);
+hr = stream->Stat(
+    &streamStats,
+    STATFLAG_NONAME
+);
 
-    if (!pointer)
-        return false;
+if (FAILED(hr)) {
+    std::cerr
+        << "[JPEG] Failed to retrieve actual stream size: "
+        << std::hex << hr << std::dec
+        << std::endl;
 
-    const unsigned char* begin =
-        static_cast<const unsigned char*>(pointer);
+    return false;
+}
 
-    jpeg.assign(begin, begin + size);
+const ULONGLONG logicalSize64 =
+    streamStats.cbSize.QuadPart;
 
-    GlobalUnlock(memory);
+const SIZE_T allocatedSize = GlobalSize(memory);
 
-    return !jpeg.empty();
+if (
+    logicalSize64 == 0 ||
+    logicalSize64 > 20ULL * 1024 * 1024 ||
+    allocatedSize == 0 ||
+    logicalSize64 > allocatedSize
+) {
+    std::cerr
+        << "[JPEG] Invalid stream size. Logical: "
+        << logicalSize64
+        << ", allocated: "
+        << allocatedSize
+        << std::endl;
+
+    return false;
+}
+
+const SIZE_T logicalSize =
+    static_cast<SIZE_T>(logicalSize64);
+
+// Report only the first five frames to avoid log flooding.
+static unsigned int jpegSizeDiagnosticCount = 0;
+
+if (jpegSizeDiagnosticCount < 5) {
+
+    std::cerr
+        << "[JPEG FORENSICS] Logical JPEG bytes: "
+        << logicalSize
+        << ", allocated bytes: "
+        << allocatedSize
+        << ", unused allocation: "
+        << (allocatedSize - logicalSize)
+        << std::endl;
+
+    ++jpegSizeDiagnosticCount;
+}
+
+void* pointer = GlobalLock(memory);
+
+if (!pointer)
+    return false;
+
+const unsigned char* begin =
+    static_cast<const unsigned char*>(pointer);
+
+jpeg.assign(begin, begin + logicalSize);
+
+GlobalUnlock(memory);
+
+return !jpeg.empty();
+
 }
 
 static bool findCaptureOutput(
