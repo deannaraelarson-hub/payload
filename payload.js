@@ -229,6 +229,10 @@ let dataChannelReady = false;
 let peerConnectionReady = false;
 let adminConnected = false;
 
+const viewerPeers = new Map();
+let controllerSessionId = null;
+let captureStarted = false;
+
 // ==========================================
 // INITIALIZE WEBRTC
 // ==========================================
@@ -1035,125 +1039,74 @@ frameServer.listen(4174, '127.0.0.1', () => {
 
 // =============================================
 // FORWARD JPEG FRAMES TO WEBRTC
-// =============================================
 function forwardJpegToWebRTC(jpegBuffer) {
     if (!jpegBuffer || jpegBuffer.length === 0) {
         frameCountDropped++;
         return;
     }
 
-    // DEBUG: Log the state every 50 frames to avoid spam
-    if (frameCountReceived % 50 === 0) {
-        log(`[FRAME] Debug: nativePeerId=${!!nativePeerId}, dcReady=${dataChannelReady}, adminConnected=${adminConnected}`);
+    let sentCount = 0;
+    let eligibleCount = 0;
+
+    for (const [sessionId, session] of viewerPeers) {
+        const pc = session.pc;
+        const dc = session.channel;
+
+        if (
+            !pc ||
+            !dc ||
+            dc.readyState !== 'open' ||
+            pc.connectionState !== 'connected'
+        ) {
+            continue;
+        }
+
+        eligibleCount++;
+
+        if (dc.bufferedAmount > MAX_BUFFERED_AMOUNT) {
+            continue;
+        }
+
+        const maxMessageSize = pc.sctp?.maxMessageSize ?? null;
+
+        if (
+            maxMessageSize > 0 &&
+            jpegBuffer.length > maxMessageSize
+        ) {
+            logError('[FRAME] Frame exceeds negotiated message size:', {
+                sessionId,
+                frameBytes: jpegBuffer.length,
+                maxMessageSize
+            });
+            continue;
+        }
+
+        try {
+            dc.send(jpegBuffer);
+            sentCount++;
+        } catch (error) {
+            logError(`[FRAME] Send failed for viewer ${sessionId}:`, error);
+        }
     }
 
-    // Check if we have a valid peer and data channel
-    if (
-        !nativePeerId ||
-        !dataChannel ||
-        dataChannel.readyState !== 'open' ||
-        !adminConnected
-    ) {
+    if (sentCount > 0) {
+        frameCountForwarded++;
+    } else {
         frameCountDropped++;
-        return;
     }
 
-    // Prevent excessive buffering
-    if (dataChannel.bufferedAmount > MAX_BUFFERED_AMOUNT) {
-        frameCountDropped++;
-        return;
-    }
-
-  // ==========================================
-// FIRST FRAME TRANSMISSION DIAGNOSTICS
-// ==========================================
-
-const frameBytes = Buffer.isBuffer(jpegBuffer)
-    ? jpegBuffer.length
-    : Number(jpegBuffer?.byteLength ?? jpegBuffer?.length ?? 0);
-
-const negotiatedMaxMessageSize =
-    nativePeerId?.sctp?.maxMessageSize ?? null;
-
-    // Never send an oversized SCTP message.
-if (
-    negotiatedMaxMessageSize > 0 &&
-    frameBytes > negotiatedMaxMessageSize
-) {
-    frameCountDropped++;
-
-    logError('[WEBRTC] Oversized frame rejected before transmission:', {
-        frameBytes,
-        negotiatedMaxMessageSize
-    });
-
-    return;
-}
-
-const diagnoseFrame = frameSendDiagnosticCount < 5;
-
-if (diagnoseFrame) {
-    frameSendDiagnosticCount++;
-
-    log(
-        '[WEBRTC FORENSICS] FRAME_SEND_ATTEMPT:',
-        JSON.stringify({
-            timestamp: new Date().toISOString(),
-            frameNumber: frameCountReceived,
-            payloadBytes: frameBytes,
-            payloadType: Buffer.isBuffer(jpegBuffer)
-                ? 'Buffer'
-                : Object.prototype.toString.call(jpegBuffer),
-            maxMessageSize: negotiatedMaxMessageSize,
-            channelState: dataChannel?.readyState,
-            channelId: dataChannel?.id,
-            bufferedAmount: dataChannel?.bufferedAmount,
-            peerState: nativePeerId?.connectionState,
-            iceState: nativePeerId?.iceConnectionState,
-            sctpState: nativePeerId?.sctp?.transport?.state
-        })
-    );
-}
-
-try {
-
-    dataChannel.send(jpegBuffer);
-
-    frameCountForwarded++;
-
-    if (diagnoseFrame) {
-        log(
-            '[WEBRTC FORENSICS] FRAME_SEND_ACCEPTED:',
-            JSON.stringify({
-                timestamp: new Date().toISOString(),
-                payloadBytes: frameBytes,
-                channelState: dataChannel.readyState,
-                bufferedAmount: dataChannel.bufferedAmount
-            })
-        );
-    }
-
-} catch (err) {
-
-    frameCountDropped++;
-
-    logError('[FRAME] WebRTC send failed', err);
-
-    if (diagnoseFrame) {
-        logError(
-            '[WEBRTC FORENSICS] FRAME_SEND_EXCEPTION:',
-            {
-                payloadBytes: frameBytes,
-                maxMessageSize: negotiatedMaxMessageSize,
-                channelState: dataChannel?.readyState,
-                errorName: err?.name,
-                errorMessage: err?.message,
-                stack: err?.stack
-            }
-        );
+    if (frameCountReceived % 300 === 0) {
+        log('[FRAME FANOUT]', {
+            received: frameCountReceived,
+            forwardedFrames: frameCountForwarded,
+            droppedFrames: frameCountDropped,
+            activeViewerSessions: viewerPeers.size,
+            eligibleViewers: eligibleCount,
+            successfulRecipients: sentCount
+        });
     }
 }
-}
+ 
 
 
 
@@ -1174,10 +1127,26 @@ try {
          isConnected = true;
          log(`[WS] Connected. Sending identity...`);
 
-         ws.on('close', () => {
-             log("[WS] Connection closed.");
-             globalThis.joinRequested = false; // Reset the flag
-         });
+       ws.on('close', () => {
+    log('[WS] Connection closed.');
+
+    for (const sessionId of [...viewerPeers.keys()]) {
+        closeWebRTCPeer('server_websocket_disconnected', sessionId);
+    }
+
+    viewerPeers.clear();
+    controllerSessionId = null;
+    captureStarted = false;
+
+    try {
+        desktopCaptureProcess?.stdin.write('RELEASE_ALL\n');
+    } catch (error) {
+        logError('[INPUT] Disconnect release failed:', error);
+    }
+
+    joinRequested = false;
+    currentJoinId = null;
+});
 
          // Get Device Info using the fast native function
          const deviceInfo = getDeviceInfo();
@@ -1235,198 +1204,209 @@ log('[WS DEBUG] Request ID: ' + (data.requestId || 'NONE'));
         // =========================================
 
         if (
-            data.type === 'request_join' ||
-            data.type === 'join'
+    data.type === 'request_join' ||
+    data.type === 'join'
+) {
+    const sessionId = String(
+        data.sessionId || data.requestId || ''
+    );
+
+    if (!sessionId) {
+        logError('[JOIN] Rejected: missing sessionId.');
+        return;
+    }
+
+    // Reject only a duplicate request for this same viewer.
+    if (viewerPeers.has(sessionId)) {
+        log('[JOIN] Duplicate viewer session ignored: ' + sessionId);
+        return;
+    }
+
+    // These globals remain for legacy diagnostics only.
+    joinRequested = true;
+    currentJoinId = sessionId;
+
+    log('[JOIN] Administrator requested desktop access: ' + sessionId);
+
+    const ack = {
+        type: 'join_ack',
+        id: myId,
+        sessionId
+    };
+
+    if (!safeSend(JSON.stringify(ack))) {
+        logError('[JOIN] Failed to acknowledge join request: ' + sessionId);
+        return;
+    }
+
+    log('[JOIN] Join acknowledgement sent: ' + sessionId);
+
+    // Start the shared native capture only once.
+    if (!captureStarted) {
+        if (
+            desktopCaptureProcess &&
+            desktopCaptureProcess.exitCode === null
         ) {
+           
+        try {
+            // Set immediately so another JOIN cannot start capture twice.
+            captureStarted = true;
 
-            if (joinRequested) {
-                log('[JOIN] Duplicate join request ignored.');
-                return;
-            }
+            desktopCaptureProcess.stdin.write(
+                'START_CAPTURE\n',
+                (err) => {
+                    if (err) {
+                        captureStarted = false;
 
-            joinRequested = true;
-
-            currentJoinId =
-                data.sessionId ||
-                data.requestId ||
-                null;
-
-            log('[JOIN] Administrator requested desktop access.');
-
-            // Send JOIN acknowledgement.
-            const ack = {
-                type: 'join_ack',
-                id: myId
-            };
-
-            if (currentJoinId) {
-                ack.sessionId = currentJoinId;
-            }
-
-            if (!safeSend(JSON.stringify(ack))) {
-
-                joinRequested = false;
-
-                logError('[JOIN] Failed to acknowledge join request.');
-
-                return;
-            }
-
-            log('[JOIN] Join acknowledgement sent.');
-
-            // Start native desktop capture.
-            if (
-                desktopCaptureProcess &&
-                desktopCaptureProcess.exitCode === null
-            ) {
-
-                try {
-
-                    desktopCaptureProcess.stdin.write(
-                        'START_CAPTURE\n',
-                        (err) => {
-
-                            if (err) {
-                                logError(
-                                    '[JOIN] Capture start command failed:',
-                                    err
-                                );
-                            } else {
-                                log('[JOIN] START_CAPTURE delivered.');
-                            }
-
-                        }
-                    );
-
-                } catch (err) {
-
-                    logError(
-                        '[JOIN] Could not start native capture:',
-                        err
-                    );
-
+                        logError(
+                            '[JOIN] Capture start command failed:',
+                            err
+                        );
+                    } else {
+                        log('[JOIN] Shared START_CAPTURE delivered.');
+                    }
                 }
-
-            } else {
-
-                log('[JOIN] Native agent not running. Launching...');
-
-                launchDesktopCaptureAgent();
-
+            );
+        } 
+            catch (err) {
+                logError(
+                    '[JOIN] Could not start native capture:',
+                    err
+                );
             }
-
-            // Initialize WebRTC.
-            log('[JOIN] Initializing WebRTC connection...');
-
-            const initialized = await initializeWebRTCPeer();
-
-            if (!initialized) {
-
-                logError('[JOIN] WebRTC initialization failed.');
-
-                return;
-            }
-
-            log('[JOIN] WebRTC initialization completed.');
-
-            return;
+        } else {
+            log('[JOIN] Native agent not running. Launching...');
+            launchDesktopCaptureAgent();
         }
+    } else {
+        log('[JOIN] Shared capture already running; reusing it.');
+    }
 
+    // Create an independent WebRTC peer for this viewer.
+    log('[JOIN] Initializing WebRTC viewer: ' + sessionId);
+
+    const initialized = await initializeWebRTCPeer(sessionId);
+
+    if (!initialized) {
+        logError('[JOIN] WebRTC initialization failed: ' + sessionId);
+        return;
+    }
+
+    log('[JOIN] WebRTC initialization completed: ' + sessionId);
+    return;
+}
 
         // =========================================
         // 2. ADMINISTRATOR SDP ANSWER
-        // =========================================
+       // =========================================
+// 2. VIEWER SDP ANSWER
+// =========================================
 
-        if (data.type === 'answer') {
+if (data.type === 'answer') {
+    if (!data.sessionId) {
+        logError('[SIGNAL] Answer rejected: missing sessionId.');
+        return;
+    }
 
-            log('[SIGNAL] Administrator SDP answer received.');
+    const result = await handleWebRTCSignaling(data);
 
-            if (!nativePeerId) {
+    if (!result) {
+        logError('[SIGNAL] Answer processing failed for ' + data.sessionId);
+    }
 
-                logError('[SIGNAL] Cannot process answer: peer does not exist.');
-
-                return;
-            }
-
-            const answerResult = await handleWebRTCSignaling(data);
-
-            if (answerResult) {
-
-                log('[SIGNAL] Administrator SDP answer processed.');
-
-            } else {
-
-                logError('[SIGNAL] Administrator SDP answer processing failed.');
-
-            }
-
-            return;
-        }
+    return;
+}
 
 
-        // =========================================
-        // 3. ADMINISTRATOR ICE CANDIDATES
-        // =========================================
+// =========================================
+// 3. VIEWER ICE CANDIDATE
+// =========================================
 
-        if (
-            data.type === 'candidate' ||
-            data.type === 'ice_candidate'
-        ) {
+if (
+    data.type === 'ice_candidate' ||
+    data.type === 'candidate'
+) {
+    if (!data.sessionId) {
+        logError('[SIGNAL] ICE candidate rejected: missing sessionId.');
+        return;
+    }
 
-            log('[SIGNAL] Administrator ICE candidate received.');
+    const candidateMessage = {
+        ...data,
+        type: 'ice_candidate',
+        candidate: data.candidate || data.iceCandidate
+    };
 
-            if (!nativePeerId) {
+    const result = await handleWebRTCSignaling(candidateMessage);
 
-                logError('[SIGNAL] Cannot process ICE: peer does not exist.');
+    if (!result) {
+        logError(
+            '[SIGNAL] ICE candidate processing failed for ' +
+            data.sessionId
+        );
+    }
 
-                return;
-            }
-
-            // Normalize candidate message format.
-            const candidateMessage = {
-                ...data,
-                type: 'ice_candidate',
-                candidate: data.candidate || data.iceCandidate
-            };
-
-            const candidateResult =
-                await handleWebRTCSignaling(candidateMessage);
-
-            if (candidateResult) {
-
-                log('[SIGNAL] Administrator ICE candidate processed.');
-
-            } else {
-
-                logError('[SIGNAL] Administrator ICE candidate processing failed.');
-
-            }
-
-            return;
-        }
+    return;
+}
 
 
         // =========================================
         // 4. ADMINISTRATOR LEAVING
         // =========================================
+// =========================================
+// 4. INDIVIDUAL VIEWER LEAVING
+// =========================================
 
-        if (
-            data.type === 'leave' ||
-            data.type === 'leave_session' ||
-            data.type === 'stop_capture'
-        ) {
+if (
+    data.type === 'leave' ||
+    data.type === 'leave_session'
+) {
+    const sessionId = data.sessionId;
 
-            log('[JOIN] Administrator ended the session.');
+    if (!sessionId) {
+        logError('[LEAVE] Rejected: missing sessionId.');
+        return;
+    }
 
-            joinRequested = false;
-            currentJoinId = null;
+    log('[LEAVE] Viewer leaving: ' + sessionId);
 
-            closeWebRTCPeer('administrator_leave:' + data.type);
+    if (controllerSessionId === sessionId) {
+        controllerSessionId = null;
 
-            log('[JOIN] WebRTC connection closed.');
-
-            return;
+        try {
+            desktopCaptureProcess?.stdin.write('RELEASE_ALL\n');
+        } catch (error) {
+            logError('[INPUT] Could not release held input:', error);
         }
+    }
+
+    closeWebRTCPeer('viewer_leave', sessionId);
+
+    log('[LEAVE] Viewer connection closed: ' + sessionId);
+
+    return;
+}
+
+
+// =========================================
+// 5. CONTROL OWNERSHIP UPDATE
+// =========================================
+
+if (data.type === 'control_changed') {
+    controllerSessionId = data.controllerSessionId || null;
+
+    log('[CONTROL] Controller changed: ' + (controllerSessionId || 'NONE'));
+
+    if (!controllerSessionId) {
+        try {
+            desktopCaptureProcess?.stdin.write('RELEASE_ALL\n');
+        } catch (error) {
+            logError('[INPUT] Failed to release held input:', error);
+        }
+    }
+
+    return;
+}
 
 
         // =========================================
@@ -1494,79 +1474,90 @@ function safeSend(msg) {
 
 
 
-function closeWebRTCPeer(reason = 'unspecified') {
+function closeWebRTCPeer(reason = 'unspecified', sessionId = null) {
+    const id = String(sessionId || '');
+    const viewer = viewerPeers.get(id);
 
-    const pc = nativePeerId;
-    const dc = dataChannel;
-
-    const details = {
-        event: 'LOCAL_PEER_CLEANUP_REQUESTED',
-        reason,
-        timestamp: new Date().toISOString(),
-
-        joinRequested,
-        currentJoinId,
-
-        channelState: dc?.readyState || 'none',
-        channelLabel: dc?.label || null,
-
-        peerState: pc?.connectionState || 'none',
-        iceState: pc?.iceConnectionState || 'none',
-        signalingState: pc?.signalingState || 'none',
-        sctpState: pc?.sctp?.transport?.state || 'unavailable',
-
-        nativePeerStillActive: !!pc && nativePeerId === pc,
-
-        callStack: new Error(
-            'closeWebRTCPeer invocation'
-        ).stack
-    };
-
-    log(
-        '[WEBRTC FORENSICS] PEER CLEANUP REQUESTED: ' +
-        JSON.stringify(details)
-    );
-
-    if (pc) {
-        try {
-            pc.close();
-        } catch (error) {
-            logError(
-                '[WEBRTC FORENSICS] Peer close failed:',
-                error
-            );
-        }
-
-        nativePeerId = null;
+    if (!id || !viewer) {
+        log('[WEBRTC] No matching viewer peer to close:', {
+            reason,
+            sessionId: id
+        });
+        return false;
     }
 
-    dataChannel = null;
-    dataChannelReady = false;
-    peerConnectionReady = false;
-    adminConnected = false;
+    const pc = viewer.pc;
+    const dc = viewer.channel;
 
-    log('[WEBRTC] Peer connection closed.');
+    log('[WEBRTC FORENSICS] VIEWER PEER CLEANUP REQUESTED: ' +
+        JSON.stringify({
+            event: 'LOCAL_VIEWER_PEER_CLEANUP_REQUESTED',
+            reason,
+            sessionId: id,
+            timestamp: new Date().toISOString(),
+            channelState: dc?.readyState || 'none',
+            peerState: pc?.connectionState || 'none',
+            iceState: pc?.iceConnectionState || 'none',
+            signalingState: pc?.signalingState || 'none'
+        })
+    );
+
+    try {
+        if (dc && dc.readyState !== 'closed') {
+            dc.close();
+        }
+    } catch (error) {
+        logError('[WEBRTC] Viewer DataChannel close failed:', error);
+    }
+
+    try {
+        if (pc) {
+            pc.close();
+        }
+    } catch (error) {
+        logError('[WEBRTC] Viewer PeerConnection close failed:', error);
+    }
+
+    viewerPeers.delete(id);
+
+    // Maintain legacy references only if they point to this peer.
+    if (nativePeerId === pc) {
+        nativePeerId = null;
+        dataChannel = null;
+        dataChannelReady = false;
+        peerConnectionReady = false;
+        adminConnected = false;
+    }
+
+    log('[WEBRTC] Viewer peer closed:', id);
+
+    return true;
 }
 
-let pendingIceCandidates = [];
 
-async function initializeWebRTCPeer() {
-    if (!wrtc) {
+
+async function initializeWebRTCPeer(sessionId) {
+    sessionId = String(sessionId || '');
+
+    if (!sessionId) {
+        logError('[WEBRTC] Cannot initialize peer without sessionId.');
+        return false;
+    }
+        if (!wrtc) {
         logError('[WEBRTC] WRTC module not loaded.');
         return false;
     }
 
-    if (nativePeerId) {
-        log('[WEBRTC] Peer already exists, closing old one.');
-        closeWebRTCPeer('reinitialize_existing_peer');
-    }
+   const existingViewer = viewerPeers.get(sessionId);
+
+if (existingViewer) {
+    log(`[WEBRTC] Replacing existing peer for session ${sessionId}`);
+    closeWebRTCPeer('reinitialize_existing_peer', sessionId);
+}
 
     try {
         // Reset connection flags.
-        dataChannelReady = false;
-        adminConnected = false;
-        peerConnectionReady = false;
-        pendingIceCandidates = [];
+      
 
         // Create peer connection.
         const pc = new wrtc.RTCPeerConnection(ICE_CONFIGURATION);
@@ -1582,6 +1573,19 @@ async function initializeWebRTCPeer() {
         dataChannel = dc;
 
         log('[WEBRTC] Data Channel created and attached.');
+
+        const viewer = {
+    sessionId,
+    pc,
+    channel: dc,
+    pendingIceCandidates: [],
+    dataChannelReady: false,
+    adminConnected: false,
+    peerConnectionReady: false
+
+};
+
+viewerPeers.set(sessionId, viewer);
 // ==========================================
 // DATA CHANNEL FORENSICS
 // ==========================================
@@ -1637,15 +1641,15 @@ function getDataChannelSnapshot(eventName, extra = {}) {
         },
 
         desktop: {
-            joinRequested,
-            currentJoinId,
-            nativePeerIsCurrent: nativePeerId === pc,
-            dataChannelIsCurrent: dataChannel === dc,
-            dataChannelReady,
-            peerConnectionReady,
-            adminConnected,
-            websocketConnected: isConnected
-        },
+    sessionId,
+    viewerIsCurrent: viewerPeers.get(sessionId) === viewer,
+    viewerDataChannelReady: viewer.dataChannelReady,
+    viewerPeerConnectionReady: viewer.peerConnectionReady,
+    viewerAdminConnected: viewer.adminConnected,
+    legacyNativePeerIsCurrent: nativePeerId === pc,
+    legacyDataChannelIsCurrent: dataChannel === dc,
+    websocketConnected: isConnected
+},
 
         localCloseCalls: {
             dataChannel: dcDiagnostics.localChannelClose,
@@ -1848,9 +1852,9 @@ dc.onopen = () => {
 
     dcDiagnostics.openedAt = Date.now();
 
-    dataChannelReady = true;
-    adminConnected = true;
-    peerConnectionReady = true;
+viewer.dataChannelReady = true;
+viewer.adminConnected = true;
+viewer.peerConnectionReady = true;
 
     log('[WEBRTC] Data Channel opened successfully!');
     log('[WEBRTC] Administrator connected.');
@@ -1864,6 +1868,9 @@ dc.onopen = () => {
 // ==========================================
 
 dc.onclose = (event) => {
+viewer.dataChannelReady = false;
+viewer.adminConnected = false;
+viewer.peerConnectionReady = false;
 
     let assessment =
         'NO_LOCAL_CLOSE_METHOD_CALL_OBSERVED';
@@ -1898,8 +1905,7 @@ dc.onclose = (event) => {
         }
     );
 
-    dataChannelReady = false;
-    peerConnectionReady = false;
+    
 
     collectCloseStatistics();
 
@@ -1968,7 +1974,7 @@ dc.onmessage = (event) => {
 
         // PEER CONNECTION STATE.
         pc.onconnectionstatechange = () => {
-            if (nativePeerId !== pc) return;
+           if (viewerPeers.get(sessionId) !== viewer) return;
 
             const state = pc.connectionState;
 
@@ -1976,21 +1982,21 @@ dc.onmessage = (event) => {
             logDataChannelSnapshot('PEER_CONNECTION_STATE_CHANGED');
 
             if (state === 'connected') {
-                adminConnected = true;
-                peerConnectionReady = true;
+                viewer.adminConnected = true;
+viewer.peerConnectionReady = true;
             } else if (
                 state === 'disconnected' ||
                 state === 'failed' ||
                 state === 'closed'
             ) {
-                adminConnected = false;
-                peerConnectionReady = false;
+                viewer.adminConnected = false;
+viewer.peerConnectionReady = false;
             }
         };
 
         // ICE CONNECTION STATE.
         pc.oniceconnectionstatechange = () => {
-            if (nativePeerId !== pc) return;
+            if (viewerPeers.get(sessionId) !== viewer) return;
 
             const state = pc.iceConnectionState;
 
@@ -1998,8 +2004,8 @@ dc.onmessage = (event) => {
             logDataChannelSnapshot('ICE_CONNECTION_STATE_CHANGED');
 
             if (state === 'connected' || state === 'completed') {
-                adminConnected = true;
-                peerConnectionReady = true;
+                viewer.adminConnected = true;
+viewer.peerConnectionReady = true;
 
                 log('[WEBRTC] Connected to Administrator.');
             } else if (
@@ -2007,21 +2013,21 @@ dc.onmessage = (event) => {
                 state === 'failed' ||
                 state === 'closed'
             ) {
-                adminConnected = false;
-                peerConnectionReady = false;
+                viewer.adminConnected = false;
+viewer.peerConnectionReady = false;
             }
         };
 
         pc.onsignalingstatechange = () => {
 
-    if (nativePeerId !== pc) return;
+    if (viewerPeers.get(sessionId) !== viewer) return;
 
     logDataChannelSnapshot('SIGNALING_STATE_CHANGED');
 };
 
         // ICE GATHERING STATE.
         pc.onicegatheringstatechange = () => {
-            if (nativePeerId !== pc) return;
+            if (viewerPeers.get(sessionId) !== viewer) return;
 
             log(
                 '[WEBRTC] ICE Gathering State: ' +
@@ -2031,13 +2037,14 @@ dc.onmessage = (event) => {
 
         // SEND LOCAL ICE CANDIDATES TO SERVER.
         pc.onicecandidate = (event) => {
-            if (nativePeerId !== pc) return;
+           if (viewerPeers.get(sessionId) !== viewer) return;
 
             if (event.candidate) {
                 const sent = safeSend(JSON.stringify({
-                    type: 'ice_candidate',
-                    candidate: event.candidate,
-                    id: myId
+                     type: 'ice_candidate',
+    candidate: event.candidate,
+    id: myId,
+    sessionId
                 }));
 
                 if (sent === false) {
@@ -2051,21 +2058,24 @@ dc.onmessage = (event) => {
         // CREATE SDP OFFER.
         const offer = await pc.createOffer();
 
-        if (nativePeerId !== pc) {
-            return false;
-        }
+       if (viewerPeers.get(sessionId) !== viewer) {
+    log('[WEBRTC] Offer cancelled: viewer session is no longer active: ' + sessionId);
+    return false;
+}
 
         await pc.setLocalDescription(offer);
 
-        if (nativePeerId !== pc) {
-            return false;
-        }
+       if (viewerPeers.get(sessionId) !== viewer) {
+    log('[WEBRTC] Offer cancelled: viewer session is no longer active: ' + sessionId);
+    return false;
+}
 
         // Send offer to signaling server.
         const sent = safeSend(JSON.stringify({
             type: 'offer',
-            sdp: pc.localDescription,
-            id: myId
+    sdp: pc.localDescription,
+    id: myId,
+    sessionId
         }));
 
         if (sent === false) {
@@ -2084,9 +2094,11 @@ dc.onmessage = (event) => {
             error
         );
 
-        dataChannelReady = false;
-        adminConnected = false;
-        peerConnectionReady = false;
+        viewer.dataChannelReady = false;
+        
+
+        viewer.adminConnected = false;
+viewer.peerConnectionReady = false;
 
         return false;
     }
@@ -2098,33 +2110,36 @@ dc.onmessage = (event) => {
 // ======================================================
 
 async function handleWebRTCSignaling(msg) {
-    const pc = nativePeerId;
+    const sessionId = String(msg.sessionId || '');
+    const viewer = viewerPeers.get(sessionId);
 
-    if (!pc) {
-        logError('[WEBRTC] No active PeerConnection.');
+    if (!sessionId || !viewer || !viewer.pc) {
+        logError(
+            '[WEBRTC] Signaling rejected: viewer session not found: ' +
+            sessionId
+        );
         return false;
     }
 
+    const pc = viewer.pc;
+
     try {
-        // PROCESS ADMINISTRATOR ANSWER.
         if (msg.type === 'answer') {
             const answer = msg.sdp || msg.answer;
 
             if (!answer) {
-                logError('[WEBRTC] Administrator answer has no SDP.');
+                logError(
+                    '[WEBRTC] Administrator answer has no SDP: ' +
+                    sessionId
+                );
                 return false;
             }
-            log('[SIGNAL DEBUG] Answer received.');
-log('[SIGNAL DEBUG] Peer exists: ' + !!nativePeerId);
-
-if (nativePeerId) {
-    log('[SIGNAL DEBUG] Signaling state: ' + nativePeerId.signalingState);
-    log('[SIGNAL DEBUG] ICE state: ' + nativePeerId.iceConnectionState);
-}
 
             if (pc.signalingState !== 'have-local-offer') {
                 logError(
-                    '[WEBRTC] Unexpected answer. Signaling state: ' +
+                    '[WEBRTC] Unexpected answer for ' +
+                    sessionId +
+                    '. Signaling state: ' +
                     pc.signalingState
                 );
                 return false;
@@ -2134,28 +2149,35 @@ if (nativePeerId) {
                 new wrtc.RTCSessionDescription(answer)
             );
 
-            log('[WEBRTC] Administrator SDP Answer applied.');
-
-            // Process ICE candidates received before the answer.
-            const queuedCandidates = pendingIceCandidates.splice(
-                0,
-                pendingIceCandidates.length
+            log(
+                '[WEBRTC] SDP answer applied for viewer: ' +
+                sessionId
             );
 
+            const queuedCandidates =
+                viewer.pendingIceCandidates.splice(
+                    0,
+                    viewer.pendingIceCandidates.length
+                );
+
             for (const candidate of queuedCandidates) {
-                if (nativePeerId !== pc) return false;
+                if (viewerPeers.get(sessionId) !== viewer) {
+                    return false;
+                }
 
                 await pc.addIceCandidate(
                     new wrtc.RTCIceCandidate(candidate)
                 );
-
-                log('[WEBRTC] Queued ICE candidate added.');
             }
+
+            log(
+                '[WEBRTC] Queued ICE candidates processed for: ' +
+                sessionId
+            );
 
             return true;
         }
 
-        // PROCESS ADMINISTRATOR ICE CANDIDATES.
         if (msg.type === 'ice_candidate') {
             const candidate = msg.candidate;
 
@@ -2164,9 +2186,12 @@ if (nativePeerId) {
             }
 
             if (!pc.remoteDescription) {
-                pendingIceCandidates.push(candidate);
+                viewer.pendingIceCandidates.push(candidate);
 
-                log('[WEBRTC] Remote ICE candidate queued.');
+                log(
+                    '[WEBRTC] Remote ICE queued for viewer: ' +
+                    sessionId
+                );
 
                 return true;
             }
@@ -2175,7 +2200,10 @@ if (nativePeerId) {
                 new wrtc.RTCIceCandidate(candidate)
             );
 
-            log('[WEBRTC] Remote ICE candidate added.');
+            log(
+                '[WEBRTC] Remote ICE added for viewer: ' +
+                sessionId
+            );
 
             return true;
         }
@@ -2184,7 +2212,7 @@ if (nativePeerId) {
 
     } catch (error) {
         logError(
-            '[WEBRTC] Signaling error:',
+            '[WEBRTC] Signaling error for viewer ' + sessionId + ':',
             error
         );
 
@@ -2193,37 +2221,49 @@ if (nativePeerId) {
 }
 
 async function handleWebRTCAnswer(data) {
-    if (!nativePeerId) {
-        logError('[WEBRTC] No peer connection to set answer on.');
-        return;
+    const sessionId = String(data.sessionId || '');
+
+    if (!sessionId) {
+        logError('[WEBRTC] Legacy answer rejected: missing sessionId.');
+        return false;
     }
 
-    try {
-        const answer = new wrtc.RTCSessionDescription(data.sdp);
-        await nativePeerId.setRemoteDescription(answer);
-        log('[WEBRTC] Remote description set successfully. Waiting for ICE candidates...');
-        
-        // Check if already connected (edge case)
-        if (nativePeerId.iceConnectionState === 'connected') {
-            adminConnected = true;
-            peerConnectionReady = true;
-            log('[WEBRTC] Connection already connected!');
-        }
-    } catch (error) {
-        logError('[WEBRTC] Failed to set remote description', error);
-    }
+    return handleWebRTCSignaling({
+        ...data,
+        type: 'answer',
+        sessionId
+    });
 }
 function startMonitoring() {
     setInterval(() => {
-        if (isConnected) {
-            safeSend(JSON.stringify({ 
-                type: 'heartbeat',
-                dataChannelReady: dataChannelReady,
-                peerConnectionReady: peerConnectionReady,
-                adminConnected: adminConnected,
-                id: myId
-            }));
-        }
+        if (!isConnected) return;
+
+        const viewers = Array.from(viewerPeers.values());
+
+        const dataChannelReady = viewers.some(
+            viewer =>
+                viewer.channel &&
+                viewer.channel.readyState === 'open'
+        );
+
+        const peerConnectionReady = viewers.some(
+            viewer =>
+                viewer.pc &&
+                viewer.pc.connectionState === 'connected'
+        );
+
+        const adminConnected = viewers.some(
+            viewer => viewer.adminConnected === true
+        );
+
+        safeSend(JSON.stringify({
+            type: 'heartbeat',
+            dataChannelReady,
+            peerConnectionReady,
+            adminConnected,
+            activeViewerSessions: viewerPeers.size,
+            id: myId
+        }));
     }, 30000);
 }
 
@@ -2256,6 +2296,11 @@ const CAPTURE_AGENT_CPP_SOURCE = String.raw`
 #include <wincodec.h>
 #include <objidl.h>
 #include <ole2.h>
+
+#include <thread>
+#include <sstream>
+#include <set>
+
 
 #include <iostream>
 #include <string>
@@ -2943,6 +2988,170 @@ int main() {
     unsigned long long jpegCount = 0;
 
     auto lastJpegTime = std::chrono::steady_clock::now();
+
+    // Receive authorized remote input commands from the Node.js host.
+// Commands are newline-delimited and arrive through the process stdin pipe.
+std::thread nativeInputThread([]() {
+    std::set<WORD> heldKeys;
+    bool leftHeld = false;
+    bool rightHeld = false;
+    bool middleHeld = false;
+
+    auto sendKey = [](WORD vk, bool keyUp) {
+        INPUT input = {};
+        input.type = INPUT_KEYBOARD;
+        input.ki.wVk = vk;
+
+        if (keyUp) {
+            input.ki.dwFlags |= KEYEVENTF_KEYUP;
+        }
+
+        if (
+            vk == VK_RMENU || vk == VK_RCONTROL ||
+            vk == VK_INSERT || vk == VK_DELETE ||
+            vk == VK_HOME || vk == VK_END ||
+            vk == VK_PRIOR || vk == VK_NEXT ||
+            vk == VK_LEFT || vk == VK_RIGHT ||
+            vk == VK_UP || vk == VK_DOWN
+        ) {
+            input.ki.dwFlags |= KEYEVENTF_EXTENDEDKEY;
+        }
+
+        SendInput(1, &input, sizeof(INPUT));
+    };
+
+    auto sendMouseButton = [](DWORD flags) {
+        INPUT input = {};
+        input.type = INPUT_MOUSE;
+        input.mi.dwFlags = flags;
+        SendInput(1, &input, sizeof(INPUT));
+    };
+
+    auto releaseAll = [&]() {
+        for (WORD vk : heldKeys) {
+            sendKey(vk, true);
+        }
+
+        heldKeys.clear();
+
+        if (leftHeld) sendMouseButton(MOUSEEVENTF_LEFTUP);
+        if (rightHeld) sendMouseButton(MOUSEEVENTF_RIGHTUP);
+        if (middleHeld) sendMouseButton(MOUSEEVENTF_MIDDLEUP);
+
+        leftHeld = false;
+        rightHeld = false;
+        middleHeld = false;
+    };
+
+    std::string line;
+
+    while (std::getline(std::cin, line)) {
+        try {
+            std::istringstream input(line);
+            std::string action;
+
+            std::getline(input, action, '|');
+
+            if (action == "RELEASE_ALL") {
+                releaseAll();
+                continue;
+            }
+
+            if (action == "MOUSE_MOVE") {
+                int x = 0;
+                int y = 0;
+                char separator = 0;
+
+                if (input >> x >> separator >> y) {
+                    const int maxX = GetSystemMetrics(SM_CXSCREEN) - 1;
+                    const int maxY = GetSystemMetrics(SM_CYSCREEN) - 1;
+
+                    x = (std::max)(0, (std::min)(x, maxX));
+                    y = (std::max)(0, (std::min)(y, maxY));
+
+                    SetCursorPos(x, y);
+                }
+
+                continue;
+            }
+
+            if (action == "KEY_DOWN" || action == "KEY_UP") {
+                int value = 0;
+
+                if (!(input >> value) || value < 1 || value > 255) {
+                    continue;
+                }
+
+                const WORD vk = static_cast<WORD>(value);
+
+                if (action == "KEY_DOWN") {
+                    if (heldKeys.insert(vk).second) {
+                        sendKey(vk, false);
+                    }
+                } else {
+                    if (heldKeys.erase(vk) > 0) {
+                        sendKey(vk, true);
+                    }
+                }
+
+                continue;
+            }
+
+            if (
+                action == "MOUSE_DOWN" ||
+                action == "MOUSE_UP"
+            ) {
+                std::string button;
+                std::getline(input, button);
+
+                const bool down = action == "MOUSE_DOWN";
+
+                if (button == "left" && leftHeld != down) {
+                    sendMouseButton(
+                        down ? MOUSEEVENTF_LEFTDOWN : MOUSEEVENTF_LEFTUP
+                    );
+                    leftHeld = down;
+                }
+
+                if (button == "right" && rightHeld != down) {
+                    sendMouseButton(
+                        down ? MOUSEEVENTF_RIGHTDOWN : MOUSEEVENTF_RIGHTUP
+                    );
+                    rightHeld = down;
+                }
+
+                if (button == "middle" && middleHeld != down) {
+                    sendMouseButton(
+                        down ? MOUSEEVENTF_MIDDLEDOWN : MOUSEEVENTF_MIDDLEUP
+                    );
+                    middleHeld = down;
+                }
+
+                continue;
+            }
+
+            if (action == "MOUSE_WHEEL") {
+                int delta = 0;
+
+                if (input >> delta) {
+                    INPUT wheel = {};
+                    wheel.type = INPUT_MOUSE;
+                    wheel.mi.dwFlags = MOUSEEVENTF_WHEEL;
+                    wheel.mi.mouseData = static_cast<DWORD>(delta);
+                    SendInput(1, &wheel, sizeof(INPUT));
+                }
+            }
+
+            // START_CAPTURE and unknown commands are ignored here.
+        } catch (...) {
+            // Keep malformed input from terminating the capture process.
+        }
+    }
+
+    releaseAll();
+});
+
+nativeInputThread.detach();
 
     while (true) {
 
