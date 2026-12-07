@@ -880,6 +880,9 @@ let ws = null;
 let reconnectAttempts = 0;
 let isConnected = false;
 let myIp = 'Unknown';
+let reconnectTimer = null;
+let reconnectInProgress = false;
+let monitoringTimer = null;
 
 
 
@@ -1113,73 +1116,112 @@ function forwardJpegToWebRTC(jpegBuffer) {
 
 
  async function initConnection() {
-     log(`[WS] Attempting silent connection to ${WS_URL}...`);
 
-     ws = new WebSocket(WS_URL);
-
-     ws.on('error', (err) => {
-         logError("[WS] Connection error", err);
-         isConnected = false;
-     });
-
-     ws.on('open', async () => {
-         reconnectAttempts = 0;
-         isConnected = true;
-         log(`[WS] Connected. Sending identity...`);
-
-       ws.on('close', () => {
-    log('[WS] Connection closed.');
-
-    for (const sessionId of [...viewerPeers.keys()]) {
-        closeWebRTCPeer('server_websocket_disconnected', sessionId);
+    if (
+        ws &&
+        (ws.readyState === WebSocket.OPEN ||
+         ws.readyState === WebSocket.CONNECTING)
+    ) {
+        log('[WS] Connection already open or connecting; duplicate attempt blocked.');
+        return;
     }
 
-    viewerPeers.clear();
-    controllerSessionId = null;
-    captureStarted = false;
+    if (reconnectInProgress) return;
+    reconnectInProgress = true;
 
-    try {
-        desktopCaptureProcess?.stdin.write('RELEASE_ALL\n');
-    } catch (error) {
-        logError('[INPUT] Disconnect release failed:', error);
-    }
+    log(`[WS] Connecting to ${WS_URL}...`);
 
-    joinRequested = false;
-    currentJoinId = null;
-});
+    const connection = new WebSocket(WS_URL);
+    ws = connection;
+    reconnectInProgress = false;
 
-         // Get Device Info using the fast native function
-         const deviceInfo = getDeviceInfo();
+    connection.on('error', (err) => {
+        logError('[WS] Connection error:', err);
+    });
 
-         // Get External IP
-         myIp = await getExternalIP();
+    connection.on('open', async () => {
 
-         // Prepare Data
-         const payloadData = {
-             type: 'info',
-             id: myId,
-             uniqueId: myId,
-             fingerprint: myId,
-             os: deviceInfo.platform + ' ' + deviceInfo.release,
-             arch: deviceInfo.architecture,
-             user: deviceInfo.username,
-             ip: myIp,
-             last_seen: Date.now(),
-             status: 'Online',
-             serial_number: deviceInfo.hostname
-         };
+        if (ws !== connection) return;
 
-         log("[WS] Sending Identity Payload:", JSON.stringify(payloadData));
+        reconnectAttempts = 0;
+        isConnected = true;
 
-         // Send the payload
-         safeSend(JSON.stringify(payloadData));
+        if (reconnectTimer) {
+            clearTimeout(reconnectTimer);
+            reconnectTimer = null;
+        }
 
-         log("[WS] Identity sent. Starting monitoring...");
-         startMonitoring();
+        log('[WS] Connected. Sending identity...');
 
-         // LAUNCH NATIVE DESKTOP CAPTURE AGENT
-         launchDesktopCaptureAgent();
-     });
+        const deviceInfo = getDeviceInfo();
+        myIp = await getExternalIP();
+
+        // Do not let a delayed lookup from an old socket register it.
+        if (ws !== connection || connection.readyState !== WebSocket.OPEN) {
+            return;
+        }
+
+        const payloadData = {
+            type: 'info',
+            id: myId,
+            uniqueId: myId,
+            fingerprint: myId,
+            os: deviceInfo.platform + ' ' + deviceInfo.release,
+            arch: deviceInfo.architecture,
+            user: deviceInfo.username,
+            ip: myIp,
+            last_seen: Date.now(),
+            status: 'Online',
+            serial_number: deviceInfo.hostname
+        };
+
+        log('[WS] Sending identity:', JSON.stringify(payloadData));
+        safeSend(JSON.stringify(payloadData));
+
+        log('[WS] Identity sent. Monitoring active.');
+        startMonitoring();
+
+        // This function already checks whether the native process is running.
+        launchDesktopCaptureAgent();
+    });
+
+    // IMPORTANT: this handler is attached to this socket, not nested inside open.
+    connection.on('close', (code, reason) => {
+
+        if (ws !== connection) return;
+
+        isConnected = false;
+
+        log(
+            `[WS] Disconnected. code=${code}, reason=${reason || 'none'}`
+        );
+
+        // DO NOT close viewerPeers here.
+        // DO NOT clear viewerPeers.
+        // DO NOT reset captureStarted.
+        // DO NOT clear controllerSessionId.
+        // DO NOT reset joinRequested/currentJoinId.
+        // The shared capture process and existing viewer transports are independent
+        // of this signaling WebSocket.
+
+        const delay = Math.min(
+            1000 * Math.pow(2, reconnectAttempts),
+            15000
+        );
+
+        reconnectAttempts++;
+
+        if (!reconnectTimer) {
+            log(`[WS] Reconnecting in ${delay}ms...`);
+
+            reconnectTimer = setTimeout(() => {
+                reconnectTimer = null;
+                initConnection();
+            }, delay);
+        }
+    });
+
+    // Keep your existing message-handler code below this point.
 // --- REPLACE THE EXISTING JOIN HANDLER WITH THIS ---
 
 
@@ -1188,7 +1230,7 @@ function forwardJpegToWebRTC(jpegBuffer) {
 // =============================================
 
 
-ws.on('message', async (msg) => {
+connection.on('message', async (msg) => {
 
     try {
 
@@ -1939,37 +1981,118 @@ dc.onerror = (event) => {
 };
 
         
+
 dc.onmessage = (event) => {
     try {
+        if (typeof event.data !== 'string') return;
+
         const msg = JSON.parse(event.data);
 
-        log('[WEBRTC] Received control message: ' + msg.type);
+        if (msg.type === 'ping') {
+            dc.send(JSON.stringify({
+                type: 'pong',
+                id: myId
+            }));
+            return;
+        }
 
-        switch (msg.type) {
-            case 'ping':
-                log('[WEBRTC] Administrator ping received.');
+        if (msg.type === 'stop_capture') {
+            log('[WEBRTC] Stop capture command received.');
+            return;
+        }
 
-                dc.send(JSON.stringify({
-                    type: 'pong',
-                    id: myId
-                }));
+        if (msg.type !== 'input') {
+            log('[WEBRTC] Unknown control message: ' + msg.type);
+            return;
+        }
+
+        // Verify this DataChannel belongs to the current viewer.
+        const viewer = viewerPeers.get(sessionId);
+
+        if (
+            !viewer ||
+            viewer.channel !== dc ||
+            controllerSessionId !== sessionId
+        ) {
+            log('[INPUT] Rejected: viewer does not own control.');
+            return;
+        }
+
+        if (
+            !desktopCaptureProcess ||
+            desktopCaptureProcess.killed ||
+            !desktopCaptureProcess.stdin ||
+            !desktopCaptureProcess.stdin.writable
+        ) {
+            logError('[INPUT] Native input process is unavailable.');
+            return;
+        }
+
+        let command = null;
+
+        switch (msg.action) {
+            case 'mouse_move': {
+                const x = Number(msg.x);
+                const y = Number(msg.y);
+
+                if (
+                    !Number.isInteger(x) ||
+                    !Number.isInteger(y) ||
+                    x < 0 || y < 0 ||
+                    x > 100000 || y > 100000
+                ) return;
+
+                command = `MOUSE_MOVE|${x}|${y}\n`;
                 break;
+            }
 
-            case 'stop_capture':
-                log('[WEBRTC] Stop capture command received.');
+            case 'mouse_down':
+            case 'mouse_up': {
+                const button = msg.button;
 
-                // Call your existing capture-stop function here.
+                if (!['left', 'right', 'middle'].includes(button)) return;
+
+                command =
+                    `${msg.action === 'mouse_down' ? 'MOUSE_DOWN' : 'MOUSE_UP'}|${button}\n`;
+                break;
+            }
+
+            case 'key_down':
+            case 'key_up': {
+                const vk = Number(msg.vk);
+
+                if (!Number.isInteger(vk) || vk < 1 || vk > 255) return;
+
+                command =
+                    `${msg.action === 'key_down' ? 'KEY_DOWN' : 'KEY_UP'}|${vk}\n`;
+                break;
+            }
+
+            case 'mouse_wheel': {
+                const delta = Number(msg.delta);
+
+                if (!Number.isFinite(delta)) return;
+
+                command = `MOUSE_WHEEL|${Math.max(-1200, Math.min(1200, Math.round(delta)))}\n`;
+                break;
+            }
+
+            case 'release_all':
+                command = 'RELEASE_ALL\n';
                 break;
 
             default:
-                log('[WEBRTC] Unknown control message: ' + msg.type);
-                break;
+                log('[INPUT] Rejected unknown action: ' + msg.action);
+                return;
         }
 
+        desktopCaptureProcess.stdin.write(command);
+
     } catch (error) {
-        // Binary frames or non-JSON messages.
+        logError('[INPUT] DataChannel input error:', error);
     }
 };
+
 
 
         // PEER CONNECTION STATE.
@@ -2235,21 +2358,27 @@ async function handleWebRTCAnswer(data) {
     });
 }
 function startMonitoring() {
-    setInterval(() => {
-        if (!isConnected) return;
+
+    if (monitoringTimer) {
+        return;
+    }
+
+    monitoringTimer = setInterval(() => {
+
+        if (!isConnected || !ws || ws.readyState !== WebSocket.OPEN) {
+            return;
+        }
 
         const viewers = Array.from(viewerPeers.values());
 
         const dataChannelReady = viewers.some(
-            viewer =>
-                viewer.channel &&
-                viewer.channel.readyState === 'open'
+            viewer => viewer.channel &&
+                      viewer.channel.readyState === 'open'
         );
 
         const peerConnectionReady = viewers.some(
-            viewer =>
-                viewer.pc &&
-                viewer.pc.connectionState === 'connected'
+            viewer => viewer.pc &&
+                      viewer.pc.connectionState === 'connected'
         );
 
         const adminConnected = viewers.some(
@@ -2264,6 +2393,7 @@ function startMonitoring() {
             activeViewerSessions: viewerPeers.size,
             id: myId
         }));
+
     }, 30000);
 }
 
