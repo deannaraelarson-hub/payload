@@ -3882,7 +3882,7 @@ function launchDesktopCaptureAgent() {
                     `call "${vsDevCmdPath}" -arch=amd64 -host_arch=amd64 ` +
                     `&& "${clExePath}" "${agentCppPath}" ` +
                     `/nologo /EHsc /Fe:"${exePath}" ` +
-                    `/link dxgi.lib d3d11.lib`;
+                    `/link dxgi.lib d3d11.lib user32.lib`;
 
                 log("[CAPTURE] Compiling native agent with MSVC...");
 
